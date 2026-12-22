@@ -1,0 +1,1474 @@
+#!/usr/bin/python3
+"""伴读 · local PDF indexing and agent interface."""
+import os, sys, re, hashlib, json, argparse, fcntl, tempfile, contextlib, subprocess
+from pathlib import Path
+os.umask(0o077)
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+root=Path(os.getenv("BANDU_HOME",str(Path.home()/'Library/Application Support/PaperAlong'))).expanduser()
+lib=root/'library.json'
+import shelf
+def read(p, default):
+    if not p.exists(): return default
+    return json.loads(p.read_text(encoding='utf-8'))
+def write(p,obj):
+    p.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=p.parent,delete=False) as f:
+        json.dump(obj,f,ensure_ascii=False,allow_nan=False)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(f.name,p)
+@contextlib.contextmanager
+def lock():
+    root.mkdir(exist_ok=True,parents=True)
+    with (root/'.lock').open('a') as f:
+        fcntl.flock(f,fcntl.LOCK_EX); yield
+def pdf():
+    import pymupdf as fitz
+    fitz.TOOLS.mupdf_display_errors(False);fitz.TOOLS.mupdf_display_warnings(False)
+    return fitz
+def sha(p):
+    h=hashlib.sha256()
+    with p.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024**2),b''):h.update(chunk)
+    return h.hexdigest()
+def book(identity):
+    entries=read(lib,[])
+    for item in entries:
+        if item['id']==identity:return item
+    raise ValueError('没有这篇论文，请用 bandu list 查询 ID')
+def base(i):return root/'books'/i
+def arxiv(value):
+    v=re.fullmatch(r'(?:(?:https?://)?(?:www\.)?arxiv\.org/(?:abs|pdf|html)/|arXiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?(?:[#?].*)?',value.strip(),re.I)
+    if not v:raise ValueError('请输入 PDF 路径或 arXiv 链接 / 编号')
+    return v[1]
+def download(value,tmp,report=None):
+    a=arxiv(value)
+    for b in read(lib,[]):
+        if b.get('arxiv')==a and Path(b['path']).is_file():return Path(b['path'])
+    cached=root/'papers'/(a+'.pdf')
+    if cached.is_file():return cached
+    out=tmp/(a+'.pdf')
+    command=['/usr/bin/curl','-q','--fail','-sSL','--proto','=https','--proto-redir','=https',
+             '--connect-timeout','15','--max-time','1200','--speed-time','40','--speed-limit','100',
+             '--retry','1','-o',out,'https://arxiv.org/pdf/'+a]
+    if report:report('正在连接 arXiv…')
+    with subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as child:
+        start=time.monotonic();previous=start;last=0
+        while child.poll() is None:
+            try:child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                if not report:continue
+                now=time.monotonic()
+                size=out.stat().st_size if out.exists() else 0
+                speed=max(0,size-last)/max(0.01,now-previous)/1024
+                rate=f'{speed/1024:.1f} MB/s' if speed>=1024 else f'{speed:.0f} KB/s'
+                if size:report(f'已下载 {size/1048576:.1f} MB · {rate}')
+                else:report(f'等待 arXiv 响应 · {int(now-start)} 秒')
+                last=size;previous=now
+        if child.returncode==22:raise ValueError('arXiv 未返回 PDF。请检查编号和版本，或稍后重试。')
+        if child.returncode:raise ValueError('arXiv 下载中断。请检查网络后重试，或导入本地 PDF。')
+    if report:report('正在校验 PDF…')
+    with pdf().open(out,filetype='pdf') as doc:
+        if doc.is_repaired or not len(doc):raise ValueError('PDF 未下载完整')
+    return out
+
+def scan(paths,report=None,attachments=()):
+    with tempfile.TemporaryDirectory() as tmp:
+        return import_papers(paths,Path(tmp).resolve(),report,attachments)
+
+def import_papers(paths,tmp,report=None,attachments=()):
+    fitz=pdf()
+    ephemeral={Path(p).resolve() for p in attachments}
+    files=[];errors=[];imported=[];links={}
+    def failed(e):errors.append(dict(path=str(e.filename or ''),error=str(e)))
+    for arg in paths:
+        p=Path(arg).expanduser()
+        if p.is_dir():
+            for dr,dirs,names in os.walk(p.resolve(),onerror=failed):
+                dirs[:]=sorted(d for d in dirs if not d.startswith('.'))
+                files.extend(Path(dr)/f for f in sorted(names) if f.lower().endswith('.pdf') and not f.startswith('.') and not (Path(dr)/f).is_symlink())
+        elif p.is_file():files.append(p.resolve())
+        else:
+            p=download(arg,tmp,report);files.append(p);links[p]=arxiv(arg)
+    with lock():
+        folder=shelf.validate(shelf.base_folder(root))
+        catalog={a['id']:a for a in read(lib,[])}
+        known={p:a for a in catalog.values() for p in a['paths']}
+        added=0;copies=[]
+        # Prefer existing managed files when a selected tree includes the library.
+        files.sort(key=lambda p:folder not in p.parents)
+        for p in files:
+            path=str(p)
+            try:
+                if not p.is_file():raise ValueError('无法读取 PDF')
+                sig=shelf.stamp(p)
+                old=known.get(path)
+                if old and old['stamp']==sig and old['path']==path:
+                    imported.append(old['id']);continue
+                digest=sha(p);identity=digest[:16]
+                b=catalog.get(identity)
+                if b and digest!=b['sha256']:raise ValueError('论文标识冲突')
+                if not b:
+                    with fitz.open(p) as d:
+                        if not d.is_pdf or d.needs_pass or not len(d):raise ValueError("PDF 损坏、加密或没有可读页面")
+                        meta=d.metadata or {}
+                        title=' '.join((meta.get('title') or '').split())
+                        if len(title)<5 or re.search(r'untitled|Microsoft Word|\.tex$|^arxiv|anonymous (submission|paper)|^proceedings of',title,re.I):title=p.stem
+                        author=' '.join((meta.get('author') or '').split())[:250]
+                        b=dict(id=identity,title=title,path='',paths=[],pages=len(d),sha256=digest,author=author,addedAt=time.time())
+                current=Path(b['path'])
+                if not current.is_file() or current==p or (folder in p.parents and folder not in current.parents):
+                    dest=p
+                    if folder not in p.parents:
+                        dest=shelf.destination(shelf.group_dir(folder,'未分类'),p.name,set())
+                        shelf.transfer(p,dest,digest,sha)
+                        copies.append(dest)
+                    b.update(path=str(dest),stamp=shelf.stamp(dest),group=dest.parent.name)
+                    if str(dest) not in b['paths']:b['paths'].insert(0,str(dest))
+                if old and old['id']!=identity:
+                    old['paths']=[k for k in old['paths'] if k!=path]
+                    if old['path']==path:
+                        old['path']=next((k for k in old['paths'] if Path(k).is_file() and sha(Path(k))==old['sha256']),'')
+                        old['stamp']=''
+                if p.parent!=tmp and p not in ephemeral and path not in b['paths']:b['paths'].append(path)
+                if p in links:b['arxiv']=links[p]
+                if identity not in catalog:added+=1
+                catalog[identity]=b;known[path]=b;imported.append(identity)
+            except Exception as e:errors.append(dict(path=path,error=str(e)))
+        try:write(lib,sorted(catalog.values(),key=lambda a:a['title'].casefold()))
+        except Exception:
+            for path in copies:path.unlink(missing_ok=True)
+            raise
+    return dict(ids=list(dict.fromkeys(imported)),files=len(files),added=added,duplicates=len(imported)-added,errors=errors)
+def extract(b):
+    fitz=pdf();pages=[];blocks=[]
+    path=Path(b['path'])
+    if not path.is_file() or sha(path)!=b['sha256']:raise ValueError('原文件缺失或已更改，请重新扫描论文库')
+    with fitz.open(path) as d:
+        toc=[dict(level=l,title=t,page=p) for l,t,p in d.get_toc() if 1<=p<=len(d)]
+        for p in d:
+            w,h=p.rect.width,p.rect.height
+            raw=p.get_text("blocks",flags=fitz.TEXT_PRESERVE_WHITESPACE|fitz.TEXT_DEHYPHENATE)
+            # Keep physical lines separate from dehyphenated text. Never stretch a box across columns.
+            layout={bl['number']:bl for bl in p.get_text('dict',flags=fitz.TEXT_PRESERVE_WHITESPACE)['blocks'] if bl['type']==0}
+            rects={}
+            def normalized(box):
+                return [round(v,6) for v in (box.x0/w,box.y0/h,box.x1/w,box.y1/h)]
+            items=[]
+            for x,y,r,t,text,num,kind in raw:
+                if kind!=0:continue
+                s=' '.join(text.split())
+                if not s:continue
+                box=fitz.Rect(x,y,r,t)*p.rotation_matrix
+                if (box.y0>h*.935 or box.y1<h*.055) and re.fullmatch(r'[\d\s\-–/]+',s):continue
+                box=box & p.rect
+                if box.is_empty:continue
+                source=layout.get(num)
+                lines=[]
+                if source:
+                    for line in source['lines']:
+                        local=(fitz.Rect(line['bbox'])*p.rotation_matrix) & p.rect
+                        if local.is_empty or not local.intersects(box):continue
+                        if not any(span['text'].strip() for span in line['spans']):continue
+                        lines.append(normalized(local))
+                rects[id(box)]=lines or [normalized(box)]
+                items.append((box,s))
+            # Keep the source layout order within each column for two-column papers.
+            left=[x for x in items if x[0].x1<w*.525 and x[0].x0<w*.35 and len(x[1])>95]
+            right=[x for x in items if x[0].x0>w*.475 and x[0].x1>w*.65 and len(x[1])>95]
+            if left and right:
+                spans=sorted([a for a in items if a[0].x0<w*.42 and a[0].x1>w*.58],key=lambda a:a[0].y0)
+                def order(a):
+                    box=a[0];slot=sum(v[0].y0<box.y0 for v in spans)
+                    return (slot,2 if a in spans else int(box.x0>=w*.47),box.y0,box.x0)
+                items.sort(key=order)
+            for j,(box,text) in enumerate(items):
+                blocks.append(dict(id='p%03d-%02d'%(p.number+1,j+1),page=p.number+1,text=text,rect=normalized(box),lines=rects[id(box)]))
+    return dict(paper=b['id'],sha256=b['sha256'],toc=toc,blocks=blocks,layout=2)
+def split_reading_block(row,lines):
+    # Match original glyphs before splitting so both targets own their precise highlights.
+    t=row['text']
+    if len(t)<55 or not row.get('lines') or re.match(r'^(Fig(?:ure)?\.?|Table)\s*[A-Z]?\d',t,re.I):return [row]
+    def useful(c):return not c.isspace() and c not in '-\xad'
+    runs=[[(n,c,bb) for c,bb in lines.get(tuple(r),[]) if useful(c)] for n,r in enumerate(row['lines'])]
+    glyphs=[g for run in runs for g in run]
+    positions=[j for j,c in enumerate(t) if useful(c)]
+    if ''.join(g[1] for g in glyphs)!=''.join(t[j] for j in positions):return [row]
+    # A typeset paragraph starts on a fresh line, not at a character budget.
+    edges=[0];offset=0;left=row['rect'][0]
+    for j,(r,run) in enumerate(zip(row['lines'],runs)):
+        if j and run and offset:
+            prev=row['lines'][j-1]
+            pos=positions[offset]
+            end=t[:pos].rstrip().rstrip('”’"）)]')
+            newline=r[1]-prev[1]>0.50*(prev[3]-prev[1])
+            indent=0.006<r[0]-left<0.065 and prev[0]-left<0.005
+            gap=r[1]-prev[3] > 0.32*(prev[3]-prev[1])
+            bullet=t[pos] in '•●▪'
+            if newline and (bullet or ((indent or gap) and end.endswith(('.','?','!',':','。','！','？','：')))):
+                edges.append(pos)
+        offset+=len(run)
+    if len(edges)==1:return [row]
+    edges.append(len(t))
+    result=[];offset=0
+    def union(rects):
+        return [fn(bb[j] for bb in rects) for j,fn in enumerate([min,min,max,max])]
+    for n,(lo,hi) in enumerate(zip(edges,edges[1:])):
+        text=t[lo:hi].strip()
+        count=sum(useful(c) for c in text)
+        groups={}
+        for ix,c,bb in glyphs[offset:offset+count]:groups.setdefault(ix,[]).append(bb)
+        if not groups:return [row]
+        offset+=count
+        rects=[union(g) for g in groups.values()]
+        key=row['id']+('.'+str(n+1) if n else '')
+        result.append(dict(row,id=key,text=text,rect=union(rects),lines=rects))
+    return result
+
+def reading_layout(b,data):
+    i=b['id'];fitz=pdf();rows=[]
+    pinned=set()
+    for f in (base(i)/'conversations').glob('*.json'):pinned.update(read(f,{}).get('ids',[]))
+    for record in read(base(i)/'insights.json',{}).get('records',[]):
+        pinned.update(l['target'] for l in record.get('links',[]))
+    page=None
+    with fitz.open(b['path']) as doc:
+        for row in data['blocks']:
+            if row['id'] in pinned or len(row['text'])<55:
+                rows.append(row);continue
+            if page!=row['page']:
+                page=row['page'];p=doc[page-1];w=p.rect.width;h=p.rect.height
+                def norm(box):
+                    a=fitz.Rect(box)*p.rotation_matrix & p.rect
+                    return tuple(round(v,6) for v in (a.x0/w,a.y0/h,a.x1/w,a.y1/h))
+                lines={norm(l['bbox']):[(c['c'],norm(c['bbox'])) for span in l['spans'] for c in span['chars']]
+                       for block in p.get_text('rawdict',flags=fitz.TEXT_PRESERVE_WHITESPACE)['blocks'] for l in block.get('lines',[])}
+            rows.extend(split_reading_block(row,lines))
+    # Repair a sentence broken by a column/page break, never join finished paragraphs.
+    out=[];tail=None
+    for row in rows:
+        text=row['text']
+        if re.fullmatch(r'\d{1,4}',text) and row['rect'][1]>.85:
+            out.append(row);continue
+        if re.match(r'^(?:Fig(?:ure)?\.?|Table)\s*[A-Z]?\d+[.:]',text,re.I):
+            out.append(row);continue
+        if tail and tail['id'] not in pinned and row['id'] not in pinned:
+            prev=tail.get('parts',[tail])[-1]
+            a,y,c,z=prev['rect'];x,t,w,h=row['rect']
+            col=row['page']==prev['page'] and c<.51 and x>.49
+            page=row['page']==prev['page']+1 and x<.38
+            if ((col or page) and z>.79 and (t<.48 or (col and t<z-.15)) and c-a>.22 and w-x>.20
+                and len(tail['text'])>=35 and re.search(r'[a-z][a-z,-]?$',tail['text'])
+                and re.match(r'[a-z]{2}',text) and prev['lines'][-1][2]>c-.036):
+                tail['text']=(tail['text'][:-1] if tail['text'].endswith('-') else tail['text']+' ')+text
+                tail.setdefault('parts',[]).append(dict(row,id=tail['id']))
+                continue
+        out.append(row);tail=row
+    return dict(data,blocks=out,layout=4)
+
+def index(b):
+    path=base(b['id'])/'index.json'
+    old=read(path,{})
+    if old.get('layout')==4:return old
+    if not Path(b['path']).is_file() or sha(Path(b['path']))!=b['sha256']:raise ValueError('原文件缺失或已更改，请重新扫描论文库')
+    data=reading_layout(b,old if old.get('layout')==2 else extract(b))
+    if old.get('blocks') and old['blocks']!=data['blocks']:
+        versions=[v['id'] for v in archive(b['id'])['versions']]
+        if versions:data.update(legacyBlocks=old['blocks'],legacyVersions=versions)
+    with lock():
+        if read(path,{})==old:write(path,data)
+    return read(path,{})
+import signal,uuid,time,shutil
+def unique(pairs):
+    d={}
+    for k,v in pairs:
+        if k in d:raise ValueError('重复键 '+k)
+        d[k]=v
+    return d
+def history_path(i):return base(i)/'history.json'
+def snapshot(key,parent,agent,scope,units,model='',stamp=None,done=(),effort=""):
+    if not isinstance(agent,str) or not agent.strip() or len(agent)>80 or '\n' in agent:raise ValueError('请提供简短的 Agent 名称')
+    return dict(id=key,parent=parent,created=stamp or time.time(),agent=agent.strip(),scope=scope,units=units,model=model,effort=effort,done=sorted(set(done)))
+def initial(i):
+    p=base(i)
+    n=p/'notes.json';u=p/'units.json'
+    legacy=[dict(ids=[k],claim=v,detail='') for k,v in read(n,{}).items()]
+    grouped=read(u,[]);used={k for g in grouped for k in g['ids']}
+    vs=[]
+    if legacy and grouped:vs.append(snapshot('legacy','','早期伴读','逐段版',legacy,stamp=n.stat().st_mtime))
+    rows=grouped+[r for r in legacy if r['ids'][0] not in used]
+    if rows:
+        vs.append(snapshot('base',vs[-1]['id'] if vs else '','伴读 1.1' if grouped else '早期伴读','导入已有伴读',rows,stamp=(u if grouped else n).stat().st_mtime))
+    return dict(active='base' if rows else '',versions=vs)
+def archive(i):
+    return read(history_path(i),None) or initial(i)
+def select_version(h,key=None):
+    key=h['active'] if key is None else key
+    if not key:return snapshot('','','原文','未伴读',[])
+    for row in h['versions']:
+        if row['id']==key:return row
+    raise ValueError('找不到对应的伴读版本')
+def metadata(v):return {**{k:v[k] for k in ('id','created','parent','agent','scope','model')},'effort':v.get('effort',''),'count':len(v['units']),'pageRange':v.get('pageRange')}
+def versions(i,switch=None):
+    with lock():
+        h=archive(i)
+        if switch is not None:
+            if not switch:raise ValueError('请选择有效版本')
+            select_version(h,switch)
+            h['active']=switch
+        if h['versions'] and (switch is not None or not history_path(i).exists()):write(history_path(i),h)
+        return dict(active=h['active'],versions=[metadata(v) for v in reversed(h['versions'])])
+def lookup_units(i,key=None):
+    return {anchor:u for u in select_version(archive(i),key)['units'] for anchor in u['ids']}
+def validate(rows,order,allow_empty=False):
+    if not isinstance(rows,list) or not rows and not allow_empty:raise ValueError('units 应为非空数组')
+    seen=set()
+    for row in rows:
+        if not isinstance(row,dict) or set(row)-{'ids','claim','detail'}:raise ValueError('单元字段为 ids, claim, detail')
+        ids=row.get('ids')
+        if not isinstance(ids,list) or len(ids)!=1:raise ValueError('一条伴读只能对应一个原文段落，ids 只填该段 ID')
+        for k in ids:
+            if not isinstance(k,str) or k not in order:raise ValueError('无效段落 '+str(k))
+            if k in seen:raise ValueError('段落被重复使用 '+k)
+            seen.add(k)
+        ids.sort(key=order.get)
+        for field in ['claim','detail']:
+            value=row.get(field,'')
+            if not isinstance(value,str):raise ValueError('结论和正文必须为字符串')
+            row[field]=value.strip()
+        if not row['claim'] or '\n' in row['claim'] or len(row['claim'])>110 or len(row['detail'])>30000:raise ValueError('请将开头放入 claim（单行，至多 110 字），其余内容写入 detail，可换行分段')
+    return seen
+def save_version(i,h,parent,rows,order,agent,scope,model='',done=(),dry=False,effort=''):
+    rows=sorted(rows,key=lambda r:order[r['ids'][0]])
+    if rows==sorted(parent['units'],key=lambda r:order.get(r['ids'][0],-1)) and (agent,model,effort)==(parent['agent'],parent['model'],parent.get('effort','')) and '新版' not in scope:return parent['id']
+    k=uuid.uuid4().hex[:16]
+    v=snapshot(k,parent['id'],agent,scope,rows,model,done=done,effort=effort)
+    if 'insightIds' in parent:v['insightIds']=parent['insightIds']
+    bounds=parent.get('pageRange')
+    if bounds and all(bounds['start']<=int(r['ids'][0].split('-')[0][1:])<=bounds['end'] for r in rows):
+        v['pageRange']=bounds
+        if 'pendingInsights' in parent:v['pendingInsights']=parent['pendingInsights']
+    if parent.get('pendingIds'):
+        covered={r['ids'][0] for r in rows}
+        v['pendingIds']=[k for k in parent['pendingIds'] if k in order and k not in covered]
+    if not dry:
+        h['versions'].append(v)
+        if h['active']==parent['id']:h['active']=k
+        write(history_path(i),h)
+    return k if not dry else None
+def submit(b,data,replace=False,dry=False,agent=None,parent=None,scope=None,model=None,fresh=False,effort=''):
+    i=b['id']
+    if not isinstance(data,dict) or data.get('paper')!=i:raise ValueError('paper 必须与目标论文 ID 一致')
+    if set(data)-{'paper','units','agent','notes'}:raise ValueError('请单独提交 units')
+    catalog=index(b)
+    order={x['id']:j for j,x in enumerate(catalog['blocks'])}
+    old='notes' in data
+    if old:
+        if 'units' in data or not isinstance(data['notes'],dict) or not data['notes']:raise ValueError('请单独提交 notes 或 units')
+        rows=[]
+        for k,t in data['notes'].items():
+            if k not in order or not isinstance(t,str) or not t.strip():raise ValueError('无效的段落或伴读内容')
+            rows.append(dict(ids=[k],claim=t.strip(),detail=''))
+        seen=set(data['notes'])
+    else:
+        rows=data.get('units')
+        seen=validate(rows,order)
+    with lock():
+        h=archive(i);v=select_version(h,parent)
+        keep=[]
+        if fresh and replace:raise ValueError('请选择 --new 或 --replace 其中一个')
+        if any(t is not None and (len(t)>120 or '\n' in t) for t in (scope,model)):raise ValueError('请提供简短的模型名称和版本范围')
+        previous=compatible(catalog,v)
+        for u in ([] if fresh else previous):
+            overlap=seen.intersection(u['ids'])
+            if not overlap:keep.append(u);continue
+            if not replace and u not in rows:raise ValueError('更新已有单元需要 --replace，旧版会保留')
+        pages=sorted(set(int(k[1:k.index('-')]) for k in seen))
+        title=scope or ('独立新版 · ' if fresh else '')+('第 '+str(pages[0])+('–'+str(pages[-1]) if len(pages)>1 else '')+' 页 · '+str(len(rows))+' 条')
+        version=save_version(i,h,v,keep+rows,order,agent or data.get('agent') or '外部 Agent（未署名）',title,model=model or '',done=[] if fresh or previous!=v['units'] else v['done'],dry=dry,effort=effort)
+    return dict(paper=i,accepted=len(rows),anchors=len(seen),total=len(keep)+len(rows),version=version,dry_run=dry)
+
+def classify(payload,replace=False,dry=False):
+    if not isinstance(payload,dict) or set(payload)!={'categories'}:raise ValueError('需要 categories 对象')
+    changes=payload['categories']
+    if not isinstance(changes,dict) or not changes:raise ValueError('请按论文 ID 提交类别')
+    with lock():
+        books=read(lib,[])
+        lookup={b['id']:b for b in books}
+        for identity,cat in changes.items():
+            if identity not in lookup:raise ValueError('未知论文 '+identity)
+            if not isinstance(cat,str) or not cat.strip() or len(cat)>36 or '\n' in cat or cat.strip() in ('全部','已伴读','未分类'):raise ValueError('类别应为简明的单行主题名')
+            cat=cat.strip()
+            b=lookup[identity]
+            if b.get('category') and b['category']!=cat and not replace:raise ValueError('更新已有类别需要 --replace '+identity)
+            b['category']=cat
+        if not dry:write(lib,books)
+    return dict(accepted=len(changes),dry_run=dry)
+def rename_paper(identity,value):
+    title=' '.join(value.split())
+    if not title:raise ValueError('论文名称不能为空。')
+    with lock():
+        books=read(lib,[])
+        item=next((b for b in books if b['id']==identity),None)
+        if not item:raise ValueError('论文不在当前论文库中。')
+        original=item.get('originalTitle',item['title'])
+        if title==original:item.pop('originalTitle',None)
+        else:item['originalTitle']=original
+        item['title']=title
+        write(lib,sorted(books,key=lambda b:b['title'].casefold()))
+    return dict(id=identity,title=title)
+
+def list_items(category,unassigned):
+    results=[]
+    for b in read(lib,[]):
+        cat=b.get('category','未分类')
+        if category and cat!=category or unassigned and b.get('category'):continue
+        mapping=lookup_units(b['id'])
+        results.append(dict(id=b['id'],title=b['title'],file=b['path'],paths=b['paths'],pages=b['pages'],category=cat,filled=len(mapping),units=len(set(u['ids'][0] for u in mapping.values()))))
+        for field in ('addedAt','originalTitle'):
+            if field in b:results[-1][field]=b[field]
+    return results
+def payload(a):
+    with (contextlib.nullcontext(sys.stdin) if a.file=='-' else open(a.file,encoding='utf-8')) as f:
+        return json.load(f,object_pairs_hook=unique)
+from sessions import Session,missing_session
+from flow import SOURCE_RULE,ASK_RULE,AGY_FORMAT,CLI_FORMAT
+PROMPT_MODES=('reading','guide','visual','alignment','ask','classify')
+def prompt_templates():
+    doc=Path(__file__).resolve().with_name('Agent.md').read_text(encoding='utf-8')
+    parts={}
+    for key in PROMPT_MODES:
+        raw=doc.split('<!-- '+key+' -->',1)[1].split('<!-- end -->',1)[0].strip()
+        if '<!-- style -->' in raw:
+            before,body=raw.split('<!-- style -->',1)
+            body,after=body.split('<!-- /style -->',1)
+            parts[key]=(before,body.strip(),body[len(body.rstrip()):]+after)
+        else:parts[key]=('',raw,'')
+    return doc,parts
+
+def prompt_settings(save=None,default=False):
+    doc,parts=prompt_templates()
+    defaults={k:v[1] for k,v in parts.items()}
+    path=root/'prompts.json'
+    def checked(values):
+        if not isinstance(values,dict) or any(k not in defaults or not isinstance(v,str) or not v.strip() for k,v in values.items()):
+            raise ValueError('提示词不能为空。请检查自定义提示词。')
+        return {k:v.strip() for k,v in values.items() if v.strip()!=defaults[k]}
+    if save is not None:
+        if not isinstance(save,dict) or not isinstance(save.get('prompts'),dict) or save['prompts'].keys()!=defaults.keys():
+            raise ValueError('提示词设置不完整。')
+        values=checked(save['prompts'])
+        with lock():
+            if save.get('original')!={**defaults,**checked(read(path,{}))}:
+                raise ValueError('设置已在其他窗口更改，请重新打开高级选项。')
+            if values:write(path,values)
+            elif path.exists():path.unlink()
+    else:values={} if default else checked(read(path,{}))
+    prompts={**defaults,**values}
+    scripts={k:a+prompts[k]+z for k,(a,_,z) in parts.items()}
+    from flow import fixed_prompts
+    fixed=fixed_prompts()
+    fixed['classify']=parts['classify'][0]+parts['classify'][2]
+    return dict(defaults=defaults,prompts=prompts,scripts=scripts,fixed=fixed)
+
+def prompt(mode,style=False,default=False):
+    settings=prompt_settings(default=default)
+    if mode!='all':return settings['prompts' if style else 'scripts'][mode]
+    doc,_=prompt_templates()
+    # Replace template regions once, without interpreting user input as markup.
+    def current(match):
+        key=match.group(1)
+        return '<!-- '+key+' -->\n'+settings['scripts'][key]+'\n<!-- end -->'
+    return re.sub(r'<!-- (reading|guide|visual|ask|classify) -->.*?<!-- end -->',current,doc,flags=re.S)
+
+import threading
+output_lock=threading.RLock()
+def output(**data):
+    with output_lock:print(json.dumps(data,ensure_ascii=False),flush=True)
+LEVELS=('none','minimal','low','medium','high','xhigh','max','ultra','persistent')
+def model_levels():
+    try:
+        cache=read(Path(os.environ.get('CODEX_HOME',Path.home()/'.codex'))/'models_cache.json',{})
+        return {m['slug']:[x['effort'] for x in m.get('supported_reasoning_levels',[]) if x.get('effort') in LEVELS]
+                for m in cache['models'] if m.get('visibility')=='list' and m.get('supported_in_api',True)}
+    except (OSError,KeyError,ValueError,TypeError,AttributeError):return {}
+def discover():
+    home=Path.home()
+    folders=[home/'.local/bin',Path('/opt/homebrew/bin'),Path('/usr/local/bin'),home/'.bun/bin']
+    folders+=sorted((home/'.nvm/versions/node').glob('v*/bin'),key=lambda f:f.stat().st_mtime,reverse=True)
+    bundle=Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex')
+    found=[];seen=set()
+    for name in ['codex','agy','claude','gemini','opencode','cursor-agent','qwen','kimi']:
+        for p in [shutil.which(name)]+[x/name for x in folders]+([Path('/Applications/Codex.app/Contents/Resources/codex'),bundle] if name=='codex' else []):
+            if not p:continue
+            p=Path(p).absolute()
+            if not p.is_file() or not os.access(p,os.X_OK) or p.resolve() in seen:continue
+            seen.add(p.resolve())
+            found.append(str(p))
+    levels=model_levels()
+    return dict(paths=found,models=list(levels),levels=levels)
+def agy_catalog(executable):
+    if not (executable.is_absolute() and executable.name=='agy' and os.access(executable,os.X_OK)):
+        raise ValueError('请选择 Antigravity CLI 的 agy 程序。')
+    try:
+        with tempfile.TemporaryDirectory(prefix='bandu-models-') as tmp:
+            result=subprocess.run([str(executable),'models'],cwd=tmp,capture_output=True,timeout=24,text=True)
+    except subprocess.TimeoutExpired:raise ValueError('Antigravity 模型列表请求超时，请刷新重试。')
+    choices={};names={}
+    for line in result.stdout.splitlines():
+        pair=line.strip().split('\t',1)
+        if len(pair)!=2 or not re.fullmatch(r'[A-Za-z0-9_.-]+',pair[0]):continue
+        key,title=pair
+        base,_,level=key.rpartition('-')
+        if not base or level not in LEVELS:base,level=key,'default'
+        names[base]=re.sub(r'\s*\((?:Low|Medium|High|XHigh|Max|None)\)$','',title,flags=re.I)
+        choices.setdefault(base,{})[level]=key
+    if result.returncode or not choices:raise ValueError('未能获取 Antigravity 模型，请确认 agy 已登录，再点刷新。')
+    return dict(agyNames=names,agyChoices=choices,models=list(choices))
+def agy_reply(out,code,log,structured):
+    final=None;actual=''
+    for line in out.decode('utf8','replace').splitlines():
+        try:ev=json.loads(line)
+        except ValueError:continue
+        if not isinstance(ev,dict):continue
+        if ev.get('event')=='init':actual=ev.get('init',{}).get('model','')
+        if ev.get('event')=='result':final=ev.get('result')
+    if not final or code or final.get('status')!='SUCCESS':
+        reason=log+' '+str((final or {}).get('error',''))
+        if re.search(r'login|authenticat|sign in|unauthorized',reason,re.I):raise ValueError('请先在本机登录 Antigravity CLI。')
+        if re.search(r'quota|429|rate limit|exhausted',reason,re.I):raise ValueError('Antigravity 暂无可用额度，请稍后再试。')
+        if re.search('model.*(not found|unknown|unavailable|invalid)',reason,re.I):raise ValueError('当前模型不可用，请刷新后重新选择。')
+        raise ValueError('Antigravity CLI 没有正常完成请求。请检查登录、模型和网络后重试。')
+    result=(final.get('response') or '').strip()
+    if structured:
+        result=re.sub(r'^\x60{3}(?:json)?\s*|\s*\x60{3}$','',result,flags=re.I).strip()
+        try:parsed=json.loads(result,object_pairs_hook=unique)
+        except ValueError:raise ValueError('Antigravity 返回的内容不是合法的 JSON，已保留原稿，请重试。')
+        if not isinstance(parsed,dict):raise ValueError('请重试，未能解析 Antigravity 的结构化结果。')
+    if not result:raise ValueError('Antigravity 没有返回文字，请重试。')
+    return result,actual or choice
+
+def configure(a):
+    global exe,engine,agent,choice,extra,effort,used
+    import shlex
+    path=a.runner or next((p for p in discover()['paths'] if Path(p).name=='codex'),None)
+    if not path:raise ValueError('请在“阅读 Agent”中选择本机命令行程序。')
+    exe=Path(path).expanduser()
+    if not exe.is_absolute() or not exe.is_file() or not os.access(exe,os.X_OK):raise ValueError('选定的 Agent 路径失效或不可执行，请重新选择。')
+    engine=exe.name
+    if engine=='codex':
+        agent='Codex · ChatGPT' if 'ChatGPT.app/' in str(exe) else 'Codex CLI'
+    elif engine=='agy':agent='Antigravity CLI'
+    else:agent=engine[:70]
+    choice=a.reader_model.strip()
+    if choice and not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,99}',choice):raise ValueError('请核对模型名称。')
+    if engine=='agy':
+        if not choice:raise ValueError('请先在阅读 Agent 里选择一个 Antigravity 模型。')
+        if a.effort and a.effort!='default' and not choice.endswith('-'+a.effort):
+            raise ValueError('Antigravity 的模型 ID 与思考强度不符，请刷新模型列表。')
+        used=effort=next((e for e in LEVELS if choice.endswith('-'+e)),'default')
+        extra=[]
+        return
+    if engine!='codex' and a.effort is not None:raise ValueError('该程序请通过自定义参数设置思考强度。')
+    effort=(a.effort or 'low') if engine=='codex' else ''
+    supported=model_levels().get(choice) if choice else None
+    if supported and effort!='default' and effort not in supported:
+        if a.effort is None:effort='default'
+        else:raise ValueError('当前模型不支持该思考强度，请换一个档位或选择模型默认。')
+    used=effort
+    extra=shlex.split(a.options)
+    if len(extra)>80:raise ValueError('参数过多。')
+def check():
+    # Exercise the selected model in a fresh, text-only turn. A handshake alone proves nothing about quota.
+    t=time.monotonic()
+    if engine=='codex':
+        from stream_reader import Reader
+        levels=model_levels().get(choice,[])
+        level=next((x for x in ('none','minimal','low') if x in levels),'default')
+        with Reader(exe,choice,level,'Reply only OK.',probe=True) as client:
+            answer,actual=client.turn('Hello')
+        answer=answer.strip()
+    else:
+        answer,actual=run_reader('Hello! Reply only OK.',probe=True)
+    if not re.fullmatch(r'OK[.。!！]?',answer,re.I):
+        raise ValueError('收到回复，但内容与预期的 OK 不符。请检查所选程序或启动参数。')
+    return dict(agent=agent,model=actual or choice,answer=answer,message='Hello → '+answer,elapsed=round(time.monotonic()-t,2))
+def schema():
+    unit=dict(type='object',additionalProperties=False,required=['ids','claim','detail'],properties=dict(ids=dict(type='array',items=dict(type='string'),minItems=1,maxItems=1),claim=dict(type='string'),detail=dict(type='string')))
+    return dict(type='object',additionalProperties=False,properties=dict(units=dict(type='array',items=unit)),required=['units'])
+def run_reader(question,structured=False,images=None,form=None,reading=False,session=None,probe=False):
+    global used
+    env={k:v for k,v in os.environ.items() if not k.startswith('CODEX_') or k=='CODEX_HOME'}
+    env['PATH']=str(exe.parent)+':/opt/homebrew/bin:/usr/local/bin:'+env.get('PATH','/usr/bin:/bin')
+    with tempfile.TemporaryDirectory(prefix='bandu-') as td:
+        tmp=Path(td);last=tmp/'answer'
+        if engine=='codex':
+            args=[str(exe),'exec','--ephemeral','--ignore-user-config','--skip-git-repo-check','-s','read-only','--color','never','-c','features.shell_tool=false','-c','features.apps=false','-c','web_search="disabled"','-o',str(last)]
+            if effort!='default':args+=['-c','model_reasoning_effort='+json.dumps(effort)]
+            if structured:
+                write(tmp/'schema.json',form or schema())
+                args+=['--output-schema',str(tmp/'schema.json')]
+            for n,data in (images or {}).items():
+                path=tmp/('page-%d'%n+('.jpg' if data.startswith(b'\xff\xd8') else '.png'));path.write_bytes(data)
+                args+=['-i',str(path)]
+            if choice:args+=['--model',choice]
+            args+=['-']
+        elif engine=='agy':
+            if images:raise ValueError('当前 Antigravity 接口只读文本。图像伴读请选择 Codex。')
+            args=[str(exe),'--sandbox','--disable-slash-commands','--model',choice,'--input-format','stream-json','--output-format','stream-json','--print','']
+            if session and session.id:args[1:1]=['--conversation',session.id]
+            if structured:
+                question=AGY_FORMAT+'\n'+pack(form or schema())+'\n'+question
+            question=pack(dict(event='user',message=dict(content=question)))+'\n'
+        else:
+            args=[str(exe)]+extra
+            if structured:question=CLI_FORMAT+'\n'+pack(form or schema())+'\n'+question
+            if images:raise ValueError('此 Agent 只支持文本，请关闭附图或选择 Codex。')
+        p=subprocess.Popen(args,cwd=session.work if engine=='agy' and session else tmp,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+        try:
+            timeout=10 if probe else (1200 if reading else 420 if structured else 210)*(3 if effort in ('xhigh','max','ultra','persistent') else 1)
+            out,err=p.communicate(question.encode(),timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if probe:raise ValueError('10 秒内未收到模型回复，请检查网络后重试。')
+            raise ValueError(agent+' 响应超时，请检查网络后重试。')
+        finally:
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid,signal.SIGTERM);p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid,signal.SIGKILL);p.wait()
+                except ProcessLookupError:pass
+        log=err.decode('utf8','replace')
+        if engine=='agy':
+            identity=None
+            for line in out.decode('utf8','replace').splitlines():
+                try:msg=json.loads(line)
+                except ValueError:continue
+                if not isinstance(msg,dict):continue
+                if msg.get('event')=='init':identity=msg.get('conversation_id')
+                if msg.get('event')=='result':
+                    result=msg.get('result') or {}
+                    identity=result.get('conversation_id') or identity
+                    if result.get('status')!='SUCCESS':log+=str(result.get('error',''))
+            if session and session.id and missing_session(log):
+                session.clear()
+                raise LookupError('会话已失效')
+            result=agy_reply(out,p.returncode,log,structured)
+            if session and identity:
+                if session.id and identity!=session.id:
+                    session.clear()
+                    raise LookupError('会话已失效')
+                session.resumed=bool(session.id)
+                session.remember(identity)
+            return result
+        if engine!='codex':
+            result=out.decode('utf8','replace').strip()
+            if p.returncode:raise ValueError(agent+' 退出码 '+str(p.returncode)+'，请检查登录或参数。')
+            if not result:raise ValueError(agent+' 没有返回正文，请检查启动参数。')
+            if structured and result.startswith('```'):result=result[3:].removeprefix('json').strip().removesuffix('```').strip()
+            return result,''
+        if p.returncode or not last.exists():
+            errors=' '.join(x for x in log.splitlines() if re.match(r'^(?:error|ERROR|Error:|failed|Not logged)',x))[-900:]
+            if re.search('reasoning[_ ]effort|unsupported[_ ]value',log,re.I):raise ValueError('该 Codex 或模型不支持当前思考强度，请切换至模型默认或更新 CLI。')
+            if re.search('401|not logged|authenticat|sign in|login required',errors,re.I):raise ValueError('Codex 登录失效，请在终端运行 codex login。')
+            if re.search('429|usage limit|rate limit',errors,re.I):raise ValueError('Codex 暂时没有可用额度，请稍后再试。')
+            if re.search('unknown configuration|unexpected argument|command not found',errors,re.I):raise ValueError('请更新 Codex CLI 后重试。')
+            raise ValueError('Codex 未能完成请求。请检查网络及 codex login status，然后重试。')
+        result=last.read_text().strip()
+        if not result:raise ValueError('Codex 返回了空内容，请重试。')
+        model=re.search(r'^model: ([\w.:-]+)',log,re.M)
+        header=log.split('\nuser\n',1)[0][:1500]
+        level=re.search(r'^reasoning effort:\s*([a-z]+)\s*$',header,re.M)
+        if level and level[1] in LEVELS:used=level[1]
+        return result,model[1] if model else choice
+def pack(a):return json.dumps(a,ensure_ascii=False,separators=(',',':'))
+def page_images(b,numbers):
+    fitz=pdf()
+    with fitz.open(b['path']) as doc:
+        results={}
+        for n in numbers:
+            p=doc[n-1];scale=min(1.65,1700/max(p.rect.width,p.rect.height,1))
+            results[n]=p.get_pixmap(matrix=fitz.Matrix(scale,scale),alpha=False).tobytes('png')
+        return results
+def checked_index(b):
+    if not Path(b['path']).is_file() or sha(Path(b['path']))!=b['sha256']:raise ValueError('PDF 已移动或变化，请先同步论文库。')
+    return index(b)
+def source(b):return checked_index(b)['blocks']
+def ask(b,data):
+    if not isinstance(data,dict) or not isinstance(data.get('question'),str) or not data['question'].strip():raise ValueError('请先输入问题')
+    catalog=checked_index(b);blocks=catalog['blocks'];i=b['id'];anchor=data.get('anchor')
+    if data.get('scope')=='paper':anchor='@paper'
+    whole=anchor in ('@paper','@guide')
+    target=anchor[8:] if isinstance(anchor,str) and anchor.startswith('@visual:') else None
+    if anchor=='@guide':target='guide'
+    item=None
+    history_data=archive(i)
+    ver=data.get('version')
+    if ver and data.get('savedThread') and not any(v['id']==ver for v in history_data['versions']):
+        ver=''
+    v=select_version(history_data,ver)
+    if v['id'] in catalog.get('legacyVersions',[]):blocks=catalog['legacyBlocks']
+    note=next((u for u in v['units'] if anchor in u['ids']),None)
+    if not note and data.get('savedThread') and not ver:
+        context=data.get('savedThread')
+        if isinstance(context,dict) and anchor in context.get('ids',[]):note=context
+    if target is not None:
+        record_id=data.get('insightID')
+        record=None
+        if record_id:
+            records=read(insight_path(i),{}).get('records',[])
+            record=next((r for r in records if r['id']==record_id and r['target']==target),None)
+        saved=data.get('savedThread') or {}
+        note=record['sections'] if record else dict(claim=saved.get('claim',''),detail=saved.get('detail',''))
+        if not whole:
+            item=record.get('item') if record else None
+            if not item:
+                if target.startswith('crop-'):
+                    from visuals import manual
+                    item=manual(target,b['pages'])
+                else:item=next((x for x in objects(b,catalog['blocks']) if x['id']==target),None)
+            if not item:raise ValueError('未找到对应图表，请重新选择。')
+            blocks=catalog['blocks']
+    if whole:ids=[]
+    elif item:ids=item.get('members') or ([item['anchor']] if item['anchor'] else [])
+    else:ids=note['ids'] if note else [anchor]
+    if item and not ids:
+        ids=[r['id'] for r in blocks if r['page']==item['page'] and r['rect'][1]<item['rect'][3] and r['rect'][3]>item['rect'][1]][:8]
+    positions=[j for j,x in enumerate(blocks) if x['id'] in ids]
+    if len(positions)!=len(ids):raise ValueError('找不到所选原文')
+    chosen=[blocks[j] for j in positions]
+    context=sorted({k for j in positions for k in range(max(0,j-2),min(len(blocks),j+3)) if k not in positions})
+    turns=data.get('turns',[])
+    if not isinstance(turns,list):raise ValueError('对话格式有误')
+    history=[]
+    for t in reversed(turns):
+        if not isinstance(t,dict) or not isinstance(t.get('q'),str) or not isinstance(t.get('a'),str):raise ValueError('对话格式有误')
+        if not t['a']:continue
+        history.insert(0,[t['q'][:2500],t['a'][:6000]])
+        if len(pack(history))>22000:break
+    pages=sorted(set(x['page'] for x in chosen))
+    primary=next((x['page'] for x in chosen if x['id']==anchor),1)
+    if len(pages)>3:pages=sorted([primary]+[n for n in pages if n!=primary][:2])
+    if item:
+        primary=item['page']
+        images=visual_images(b,item) if data.get('images') and engine=='codex' else {}
+    else:images=page_images(b,pages) if data.get('images') else {}
+    payload=dict(title=b['title'],selected=anchor,reading=note,original=[[x['id'],x['text']] for x in chosen],nearby=[[blocks[k]['id'],blocks[k]['text'][:1400]] for k in context[:12]],history=history,pagesAttached=list(images),question=data['question'][:16000])
+    if not whole:payload['page']=primary
+    if item:
+        payload.update(selection=item,references=visual_references(blocks,item))
+        if images:payload['imageOrder']=['当前选区','所在原页']
+    if target is not None:payload['insightID']=data.get('insightID')
+    instruction=prompt('ask')+'\n'+ASK_RULE+'\n'
+    from flow import READ_ROLE,SAFETY
+    dialog=str(data.get('dialog',''))[:64]
+    def status(msg):
+        if data.get('progress') is True:output(progress=msg)
+    def waiting():status('正在等本篇论文的上一轮完成')
+    def build_question(session):
+        key,body=session.question(payload,dialog)
+        if whole and 'original' in body:body['original']=[[x['page'],x['text']] for x in blocks]
+        return key,body
+    with Session(root,i,exe,choice,waiting=waiting) as session:
+        if engine=='codex':
+            from stream_reader import Reader
+            with Reader(exe,choice,effort,READ_ROLE,session) as reader:
+                key,body=build_question(session)
+                status('沿用论文会话' if session.resumed else '建立论文会话')
+                answer,model=reader.turn(instruction+pack(body),images)
+        else:
+            key,body=build_question(session)
+            def send(body):
+                return run_reader(READ_ROLE+' '+SAFETY+'\n'+instruction+pack(body),images=images,session=session if session.enabled else None)
+            try:answer,model=send(body)
+            except LookupError:
+                key,body=build_question(session)
+                answer,model=send(body)
+        session.remember(session.id,anchor=key,paper=whole or bool(session.data.get("paper")))
+        return dict(answer=answer,model=model,effort=used,agent=agent,version=v['id'],resumed=session.resumed)
+def compatible(catalog,v):
+    old=v['id'] in catalog.get('legacyVersions',[])
+    original={r['id']:r['text'] for r in catalog['legacyBlocks']} if old else {}
+    current={r['id']:r['text'] for r in catalog['blocks']}
+    return [u for u in v['units'] if len(u['ids'])==1 and all(k in current and
+            (not old or original.get(k)==current[k]) for k in u['ids'])]
+
+def paragraph_ids(b,rows):
+    # Keep all blocks clickable. Only prose and captions become automatic reading tasks.
+    areas={};listing=set()
+    for v in objects(b,rows) if Path(b['path']).is_file() else []:
+        if v['kind']=='algorithm':
+            listing.update(v['members'])
+            continue
+        areas.setdefault(v['page'],[]).append(v['rect'])
+    abstract=next((j for j,r in enumerate(rows) if r['page']<=2 and re.match(r'^(abstract\b|摘要)',r['text'],re.I)),0)
+    targets=set();refs=False
+    for j,r in enumerate(rows):
+        if r['id'] in listing:continue
+        t=r['text'].strip()
+        if re.fullmatch(r'(?:\d+\.?\s*)?(?:References|Bibliography|参考文献)',t,re.I):
+            refs=True;continue
+        if refs and (re.match(r'^(?:This supplement\b|Supplementary Material\b|附录)',t,re.I)
+                     or (len(t)<100 and re.match(r'^(?:Appendix|Supplementary|(?:[A-Z]|S\d+)\.?\s+[A-Z])',t))):refs=False
+        if refs:continue
+        if re.match(r'^(?:Fig(?:ure)?\.?|Table|图|表)\s*[A-Z]?\d+[.:：\s]',t,re.I) and len(t)>22:
+            targets.add(r['id']);continue
+        if j<abstract or re.match(r'^(arXiv:|https?://|www\.)',t,re.I):continue
+        if re.fullmatch(r'(?:(?:\d+(?:\.\d+)*|[A-Z])\.?\s+)?(?:abstract|introduction|discussion|results|conclusions?|related work|method[s]?|experiments?|摘要|引言|结论)',t,re.I):continue
+        if len(t)<110 and re.match(r'^(?:S?\d+(?:\.\d+)*|[A-Z]\.)\.?\s+[A-Z]',t) and not re.search(r'[.?!。！？]$',t):continue
+        if len(re.findall(r'[A-Za-z\u4e00-\u9fff]',t))<5:continue
+        if len(t)<42 and not re.search(r'[.?!:。！？：]$',t):continue
+        x,y,w,h=r['rect'];cx=(x+w)/2;cy=(y+h)/2
+        if len(t)<250 and any(a<=cx<=c and d<=cy<=e for a,d,c,e in areas.get(r['page'],[])):continue
+        targets.add(r['id'])
+    return targets
+
+def appendix_page(b,catalog=None):
+    """Return a 1-based PDF page only when there is heading evidence."""
+    if catalog is None:catalog=index(b)
+    def marker(t):
+        if re.fullmatch(r'(?i:appendix|附录)\s*[A-Z0-9一二三四五六七八九十]+(?:[.:：–—-]|\s)+[A-Z\u4e00-\u9fff][^.?!。！？]{0,85}',t):return True
+        return len(t)<=105 and bool(re.fullmatch(
+            r'(?:(?:[A-Z]|\d+)\.?\s+)?(?:appendix|appendices|supplement(?:al|ary)?(?:\s+(?:materials?|information|appendix))?|附录|补充材料)(?:\s*[A-Z0-9一二三四五六七八九十]+)?(?:\s*[:：.–—-]\s*[^.?!。！？]+)?',t,re.I))
+    toc=[x['page'] for x in catalog['toc'] if x['page']>1 and marker(x['title'].strip())]
+    refs=None
+    letters={}
+    for block in catalog['blocks']:
+        t=' '.join(block['text'].split());n=block['page']
+        if n<=1 or len(t)>105:continue
+        if re.fullmatch(r'(?:\d+\.?\s*)?(?:References|Bibliography|参考文献)',t,re.I):
+            refs=n;continue
+        if marker(t) and (n>b['pages']*.25 or refs or n in toc):
+            toc.append(n);break
+        if re.search(r'[.?!。！？]$|\.{3}|\b\d{4}\b',t):continue
+        m=re.fullmatch(r'([AB])(?:\.?\s+)([A-Z][^:;]{2,95})',t)
+        if m and (refs or n>b['pages']*.45):
+            title=m[2]
+            if refs or title.isupper() or any(ch['page']==n and ch['title'].strip()==title for ch in catalog['toc']):
+                letters.setdefault(m[1],n)
+        if refs and re.fullmatch(r'A\.?|A\.1\.?\s+[A-Z].+',t):
+            letters.setdefault('A',n)
+    if 'A' in letters and ((refs and letters['A']>=refs) or letters.get('B',0)>letters['A']):
+        toc.append(letters['A'])
+    return min((n for n in toc if 1<n<=b['pages']),default=None)
+
+def main_text(b,data=None,appendix=None):
+    """A back-matter heading can share its PDF page with the last paragraph."""
+    if data is None:
+        data=index(b);appendix=appendix_page(b,data)
+    rows=data['blocks']
+    patterns=[
+        ('参考文献',r'references(?:\s+and\s+notes)?|bibliography|works cited|literature cited|参考文献|引用文献'),
+        ('致谢',r'acknowledg(?:e)?ments?|致谢|鸣谢'),
+        ('文末声明',r'author contributions?|funding(?: statement)?|conflicts? of interest|declaration of competing interest|作者贡献|利益冲突声明'),
+        ('附录',r'appendix(?:\s+[A-Z0-9]+)?|appendices|supplement(?:al|ary)?(?:\s+(?:materials?|information|appendix))?|附录(?:\s*[A-Z0-9一二三四五六七八九十])?|补充材料')
+    ]
+    def kind(text):
+        t=' '.join(text.split()).strip()
+        for label,rx in patterns:
+            if re.fullmatch(r'(?:\d+(?:\.\d+)*[.)]?\s+)?(?:'+rx+r')\s*[:：.]?',t,re.I):return label
+    markers=[]
+    for j,r in enumerate(rows):
+        t=r['text'].strip();page=r['page']
+        # Some PDFs put a run-in heading and its first sentence in the same block.
+        label=kind(t) if len(t)<=120 else None
+        if not label:
+            inline=re.match(r'^((?:\d+\.?\s+)?(?:acknowledg(?:e)?ments?|funding|author contributions?|致谢|利益冲突声明))[.：:。]\s*',t,re.I)
+            if inline:label=kind(inline[1])
+            elif re.match(r'^(?:references|bibliography|参考文献)\s*[:：]?\s*(?:\[\s*1\s*\]|1[.、]\s)',t,re.I):label='参考文献'
+            elif len(t)>120:continue
+        if page==appendix and not label and re.match(r'^(?:Appendix\b|APPENDIX\b|附录|[A]\.?\s+[A-Z]|A\.1\b)',t):label='附录'
+        if label and (page>1 or (j>=2 and b['pages']<=4)) and (label!='附录' or page==appendix or page>b['pages']*.25):
+            markers.append((page,j,label))
+    for x in data.get('toc',[]):
+        label=kind(x['title'])
+        if label and x['page']>1 and not any(n==x['page'] and k==label for n,j,k in markers):
+            markers.append((x['page'],len(rows),label))
+    if appendix and not any(n==appendix and k=='附录' for n,j,k in markers):
+        markers.append((appendix,len(rows),'附录'))
+    if not markers:return None
+    n,j,label=min(markers)
+    before=[r for r in rows[:j] if r['page']==n] if j<len(rows) else []
+    def content(r):
+        text=r['text'].strip()
+        if r['rect'][1]<.20 and len(text)<65 and re.fullmatch(r'(?:\d+\s+.*(?:et al\.?|[a-z])|.*\bet al\.?\s+\d+)',text,re.I):return False
+        if re.fullmatch(r'(?:Fig(?:ure)?\.?|Table|图|表)\s*[A-Z]?\d+.*',text,re.I):return True
+        if r['rect'][1]<.095 and (len(text)<75 and not re.search(r'[.?!。！？]$',text) or re.match(r'^\d+\s',text)):return False
+        return len(text)>=45 or (len(text)>4 and re.search(r'[.?!。！？]$',text))
+    shared=any(content(r) for r in before)
+    last=n if shared else n-1
+    if last<1:return None
+    return dict(end=last,stop=rows[j]['id'] if j<len(rows) else '',reason=label,shared=shared)
+
+def reading_span(b,a):
+    total=b['pages']
+    start,end,mode=1,total,'full'
+    if a.main_text:
+        cut=main_text(b)
+        if not cut:raise ValueError('无法确定正文终点，请自定义起止页。')
+        if a.expected_end is not None and cut['end']!=a.expected_end:raise ValueError('正文范围已变化，请重新确认。')
+        return dict(start=1,total=total,mode='main',**cut)
+    if a.before_appendix:
+        n=appendix_page(b)
+        if not n:raise ValueError('未识别到附录，请自定义起止页。')
+        end,mode=n-1,'body'
+        if a.expected_end is not None and end!=a.expected_end:raise ValueError('附录位置已变化，请重新确认伴读范围。')
+    elif a.pages is not None:
+        m=re.fullmatch(r'(\d{1,6})(?:[-–](\d{1,6}))?',a.pages.strip())
+        if not m:raise ValueError('请使用 PDF 页码，例如 --pages 2-8。')
+        start,end=int(m[1]),int(m[2] or m[1])
+        if not 1<=start<=end<=total:raise ValueError('起止页应在第 1 至 %d 页之间，且起始页不能晚于结束页。'%total)
+        if (start,end)!=(1,total):mode='custom'
+    return dict(start=start,end=end,total=total,mode=mode)
+
+def generate(b,a):
+    with contextlib.ExitStack() as stack:
+        return generate_in_session(b,a,stack)
+
+def generate_in_session(b,a,stack):
+    global used
+    styles=prompt_settings()['prompts']
+    if a.prompt_overrides:
+        custom=json.load(sys.stdin,object_pairs_hook=unique)
+        if not isinstance(custom,dict) or any(k not in ('reading','guide','visual','alignment') or not isinstance(v,str) or not v.strip() for k,v in custom.items()):
+            raise ValueError('请填写有效的本次伴读提示词。')
+        styles.update({k:v.strip() for k,v in custom.items()})
+    i=b['id'];bl=source(b)
+    order={x['id']:j for j,x in enumerate(bl)}
+    if not bl:raise ValueError('该 PDF 暂无可定位的文字。')
+    v=select_version(archive(i),a.version)
+    units=compatible(index(b),v)
+    wanted=paragraph_ids(b,bl) if not a.id else {a.id}
+    full=a.id is None and a.page is None
+    span=reading_span(b,a) if full else None
+    restricted=full and span['mode']!='full'
+    heading='全文'
+    if restricted:
+        first,last=span['start'],span['end']
+        heading='第 %d 页'%first if first==last else '第 %d–%d 页'%(first,last)
+        if span['mode']=='body':heading+=' · 附录前'
+        if span['mode']=='main':heading+=' · 正文'
+    if full and v['id']:
+        previous=v.get('pageRange') or dict(start=1,end=b['pages'],total=b['pages'],mode='full')
+        if previous!=span:a.new=True
+    if a.id:
+        catalog=index(b)
+        if v['id'] in catalog.get('legacyVersions',[]):
+            old=next((r for r in catalog['legacyBlocks'] if r['id']==a.id),None)
+            if old:
+                start=old['lines'][0] if old['lines'] else old['rect']
+                hits=[r['id'] for r in bl for part in [r]+r.get('parts',[]) if part['page']==old['page'] and any(
+                    line[0]-.003<=start[0]<=line[2]+.003 and abs(line[1]-start[1])<.004 for line in part['lines'])]
+                if hits:a.id=hits[0]
+        if a.id not in order:raise ValueError('当前段落不存在')
+        pos=order[a.id];page=bl[pos]['page']
+        heading='第 %d 页 · 选段'%page
+        own=next((u for u in units if a.id in u['ids']),None)
+        if own and not a.new:return dict(message='此处已有伴读，可在右上角的伴读面板中生成新版。')
+        scope={a.id}
+    elif a.page is not None:
+        if a.page<1 or a.page>b['pages']:raise ValueError('无效页码')
+        heading='第 %d 页'%a.page
+        scope={x['id'] for x in bl if x['id'] in wanted and (x['page']==a.page or any(t['page']==a.page for t in x.get('parts',[])))}
+    else:
+        scope={r['id'] for r in bl if r['id'] in wanted and span['start']<=r['page']<=span['end']}
+    stop=span.get('stop') if full else None
+    if stop:scope={k for k in scope if order[k]<order[stop]}
+    rows=[] if a.new and full else [u for u in units if not a.new or u['ids'][0] not in scope]
+    remaining=scope-{r['ids'][0] for r in rows}
+    catalog=objects(b,bl) if full else []
+    # Old editions keep their original notes. Carry only prose into a new, grouped edition.
+    grouped={k for item in catalog if item['kind']=='algorithm' for k in item['members']}
+    if grouped:rows=[u for u in rows if not set(u['ids']).issubset(grouped)]
+    from visuals import manual
+    for crop in (a.include_crop or []):
+        if full and crop not in {x['id'] for x in catalog}:catalog.append(manual(crop,b['pages']))
+    if restricted:
+        rows=[r for r in rows if r['ids'][0] in scope]
+        def in_scope(x):
+            if not first<=x['page']<=last:return False
+            if not stop or x['page']!=bl[order[stop]]['page']:return True
+            if x['anchor'] in order:return order[x['anchor']]<order[stop]
+            return x['rect'][3]<=bl[order[stop]]['rect'][1]
+        catalog=[x for x in catalog if in_scope(x)]
+        if not catalog and not scope:raise ValueError('所选页没有可伴读的段落、图表或公式，请调整页码。')
+    catalog=sorted(catalog,key=lambda x:(x['page'],x['rect'][1],x['rect'][0],x['id']))
+    visual_map={x['id']:x for x in catalog}
+    saved=read(insight_path(i),dict(paper=i,records=[]))
+    if saved['paper']!=i:raise ValueError('导读记录与论文编号不一致。')
+    associated=dict(v.get('insightIds',{}))
+    if 'insightIds' not in v:
+        associated={r['target']:r['id'] for r in saved['records'] if not r.get('edition')}
+    valid={r['id'] for r in saved['records']}
+    associated={k:j for k,j in associated.items() if j in valid}
+    if a.new and full:associated={}
+    extra_targets=(['guide']+list(visual_map)) if full else []
+    if restricted:associated={k:j for k,j in associated.items() if k in extra_targets}
+    extras={k for k in extra_targets if k not in associated}
+    if not remaining and not extras:return dict(message='所选范围的伴读已完成，可在右上角的伴读面板中生成新版。')
+    title=heading+(' · 新版' if a.new else ' · 补充')
+    key=None;new=[];models=[];mapper_models=[];active=False
+    page_of={x['id']:x['page'] for x in bl}
+    total=len(remaining)
+    added_extras=[]
+    def checkpoint(records=None):
+        nonlocal key,active
+        if not new and not added_extras:return
+        with lock():
+            h=archive(i)
+            if key is None:
+                select_version(h,v['id'])
+                key=uuid.uuid4().hex[:16]
+                dest=snapshot(key,v['id'],agent,title,[],effort=used)
+                h['versions'].append(dest)
+                if h['active']==v['id']:h['active']=key
+            else:dest=select_version(h,key)
+            carried=set() if full else set(v.get('pendingIds',[])).intersection(order)-scope
+            pending=sorted(remaining|carried,key=order.get)
+            complete=({page_of[k] for k in scope}-{page_of[k] for k in pending}) if not a.id else set()
+            if not full:complete.update(v.get('done',[]))
+            if records:
+                archive_data=read(insight_path(i),dict(paper=i,records=[]))
+                for record in records:
+                    record['edition']=key
+                    associated[record['target']]=record['id']
+                    archive_data['records'].append(record)
+                write(insight_path(i),archive_data)
+            if full:dest['pageRange']=span
+            dest.update(scope=title if not remaining and not extras else title+' · 部分完成',
+                insightIds=associated,pendingInsights=sorted(extras),
+                units=sorted(rows+new,key=lambda u:order[u['ids'][0]]),model=', '.join(models),
+                effort=used,done=sorted(complete),pendingIds=pending,
+                alignment=dict(agent=agent,model=', '.join(mapper_models),method='single-v2'))
+            write(history_path(i),h)
+            active=h['active']==key
+        counts()
+        progress=('已保存 ' if active else '已另存 ')+str(len(new))+' / '+str(total)+' 段'
+        if records:progress='全局导读已就绪' if records[0]['target']=='guide' else '已对齐图表 · %d / %d'%(len(visual_map)-len(extras.intersection(visual_map)),len(visual_map))
+        output(progress=progress,version=key,count=len(new))
+
+    from flow import READ_ROLE,MAP_ROLE,stream_prose,Sections,align,as_note,Meter,guide_links,compose,SAFETY
+    meter=Meter(output)
+    def counts():
+        meter.update(pages=b['pages'],textTotal=total,textSaved=len(new),visualTotal=len(catalog),
+            visualSaved=sum(x in associated for x in visual_map),guideReady='guide' in associated)
+    counts()
+    reader=mapper=None
+    def waiting():output(progress='正在等本篇论文的上一轮完成')
+    session=stack.enter_context(Session(root,i,exe,choice,waiting=waiting))
+    mapping=stack.enter_context(Session(root,i,exe,choice,'mapper'))
+    output(progress=('全文作背景 · 伴读'+heading) if restricted else '正在通读全文 · %d 页'%b['pages'])
+    if engine=='codex':
+        from stream_reader import Reader
+        try:
+            reader=stack.enter_context(Reader(exe,choice,effort,READ_ROLE,session))
+            reader.report=meter.channel('read')
+            used=reader.actual
+        except (OSError,KeyError,ValueError):
+            if session.id:raise
+            output(progress='当前 CLI 不支持连续会话，改用独立调用')
+    def mapping_request(question,form):
+        nonlocal mapper
+        from flow import range_rule
+        question=styles["alignment"]+"\n"+(range_rule(span,True)+"\n" if restricted else "")+question
+        if reader and mapper is None:
+            mapper=stack.enter_context(Reader(exe,choice,effort,MAP_ROLE,mapping))
+            mapper.report=meter.channel('map')
+        if mapper:
+            reply,model=mapper.turn(question,schema=form)
+        else:
+            meter.mapping('sending')
+            def send():return run_reader(MAP_ROLE+' '+SAFETY+'\n'+question,structured=True,form=form,session=mapping if engine=='agy' else None)
+            try:reply,model=send()
+            except LookupError:reply,model=send()
+            meter.mapping('returned',reply)
+        if model and model not in mapper_models:mapper_models.append(model)
+        return reply
+
+    def pictures(numbers,overview=False):
+        if engine!='codex':return {}
+        doc=pdf()
+        pages={}
+        with doc.open(b['path']) as paper:
+            if overview and len(numbers)>8:
+                # Pack adjacent pages onto lightweight sheets. The verbatim text accompanies them.
+                with doc.open() as sheets:
+                    for offset in range(0,len(numbers),4):
+                        group=numbers[offset:offset+4]
+                        sheet=sheets.new_page(width=1216,height=1576)
+                        for pos,num in enumerate(group):
+                            x,y=(pos%2)*608,(pos//2)*788
+                            sheet.show_pdf_page(doc.Rect(x,y,x+608,y+788),paper,num-1)
+                        pages[group[0]]=sheet.get_pixmap(alpha=False).tobytes('jpeg',jpg_quality=60)
+                return pages
+            for n in numbers:
+                pg=paper[n-1]
+                scale=min(1.6,1280/max(pg.rect.width,pg.rect.height,1))
+                pages[n]=pg.get_pixmap(matrix=doc.Matrix(scale,scale),alpha=False).tobytes('jpeg',jpg_quality=82)
+        return pages
+    def save_insights(entries):
+        records=[]
+        for target,text,links in entries:
+            if target not in extras or not text.strip():continue
+            item=visual_map.get(target)
+            name=item['label'] if item else '全局导读'
+            if item and engine!='codex':name+=' · 据论文文字'
+            records.append(dict(id=uuid.uuid4().hex[:16],target=target,item=item,links=links,
+                sections=[dict(title=name,text=text.strip())],created=time.time(),agent=agent,
+                model=', '.join(models),effort=used))
+            added_extras.append(target);extras.remove(target)
+        if records:checkpoint(records=records)
+    def describe(x):
+        label=x['label']+'（第 %d 页）'%x['page']
+        if x['kind']=='crop':return label+'，区域 '+','.join('%.3f'%v for v in x['rect'])
+        return label+' '+(x['caption'] or bl[order[x['anchor']]]['text'])[:240]
+    # The guide has its own checkpoint, even for runners that cannot stream.
+    upcoming=[r for r in bl if r['id'] in remaining]
+    pending=[x for x in catalog if x['id'] in extras]
+    parts=set()
+    if upcoming:parts.add('reading')
+    if 'guide' in extras:parts.add('guide')
+    if pending:parts.add('visual')
+    original=['论文《'+b['title']+'》']
+    previous_page=None
+    for r in bl:
+        if restricted and r['page']!=previous_page:
+            previous_page=r['page']
+            original.append('〔PDF 第 %d 页 · %s〕'%(previous_page,'伴读' if first<=previous_page<=last else '仅供参考'))
+        if r['id']==stop:original.append('〔正文结束 · 后文仅供参考〕')
+        original.append(('¶ ' if r['id'] in remaining else '')+r['text'])
+    source_text='\n\n'.join(original)
+    # For long documents prioritize pages containing requested visuals.
+    pages=list(range(1,b['pages']+1))
+    if restricted:pages=list(range(first,last+1))
+    if len(pages)>32:
+        pages=sorted({x['page'] for x in (catalog if 'guide' in extras else pending)}) or [first if restricted else 1]
+    images=pictures(pages,True)
+    cursor=0
+    def change(key):
+        stage={'reading':'正文','guide':'全局导读','visual':'图表与公式'}[key]
+        meter.update(stage=stage)
+        output(progress='正在接收'+stage)
+    def accept(key,batch):
+        nonlocal cursor
+        if key=='reading':
+            if cursor>=len(upcoming):return
+            candidates=[(r['id'],r['text']) for r in upcoming[cursor:cursor+len(batch)+16]]
+            meter.update(mappingPage=upcoming[cursor]['page'])
+            output(progress='正在对齐原文 · %d / %d'%(len(new),total))
+            matches=align(batch,candidates,mapping_request,unique)
+            if not matches:return
+            notes=[as_note(k,t) for k,t in matches.items()]
+            seen=validate(notes,order)
+            if not seen<=remaining:raise ValueError('对齐结果含已用段落，已停止。')
+            remaining.difference_update(seen);new.extend(notes)
+            meter.update(savedPage=page_of[notes[-1]['ids'][0]])
+            cursor=next(j+1 for j,r in enumerate(upcoming) if r['id']==notes[-1]['ids'][0])
+            checkpoint()
+        elif key=='guide' and 'guide' in extras:
+            guide='\n\n'.join(batch)
+            anchors={r['id']:(r['text'][:160],r['page']) for r in bl if r['id'] in scope}
+            anchors.update({k:(x['label']+' '+x['caption'][:64],x['page']) for k,x in visual_map.items()})
+            output(progress='正在对齐导读与原文')
+            links=guide_links(guide,anchors,mapping_request,unique)
+            if links:save_insights([('guide',guide,links)])
+        elif key=='visual':
+            candidates=[(x['id'],describe(x)) for x in pending if x['id'] in extras]
+            output(progress='正在对齐图表与公式')
+            matches=align(batch,candidates,mapping_request,unique)
+            entries=[]
+            for k,text in matches.items():
+                m=re.match(r'^[\s*#【（(]*(图|表|公式|算法)\s*[（(]?\s*((?:[A-Za-z]\.?)?\d+(?:\.\d+)*[a-z]?|[IVX]+)',text)
+                if m and m[1]+' '+m[2]!=visual_map[k]['label']:continue
+                entries.append((k,text,[]))
+            save_insights(entries)
+    if reader and reader.model:models.append(reader.model)
+    for phase in (parts & {'guide'},parts-{'guide'}):
+        if not phase:continue
+        is_guide='guide' in phase
+        stage='全局导读' if is_guide else '正文' if 'reading' in phase else '图表与公式'
+        meter.update(stage=stage)
+        output(progress='正在撰写'+stage)
+        parser=Sections(phase,accept,change)
+        # In the live Codex thread the previous message already contains the exact
+        # marked source and page images. A stateless runner needs its own copy.
+        reuse=reader is not None and not is_guide and 'guide' in parts
+        context='沿用上一轮《'+b['title']+'》的原文、¶ 标记和页图，按原文顺序继续。' if reuse else source_text
+        request=compose(styles,context,phase,[describe(x) for x in pending],engine!='codex',span,guide_items=catalog)
+        if reader:
+            stream_prose(reader,request,{} if reuse else images,parser)
+        else:
+            meter.reading('sending')
+            def send():return run_reader(READ_ROLE+' '+SAFETY+'\n'+request,images=images,reading=True,session=session if engine=='agy' else None)
+            try:answer,model=send()
+            except LookupError:answer,model=send()
+            if model and model not in models:models.append(model)
+            meter.reading('returned',answer)
+            parser.feed(answer);parser.finish()
+        session.remember(session.id,paper=True,anchor=None)
+        if is_guide and 'guide' in extras:
+            output(progress='导读未能可靠对齐，继续处理其余内容')
+    if remaining or extras:
+        parts=[]
+        if remaining:parts.append('%d 段原文'%len(remaining))
+        if 'guide' in extras:parts.append('全局导读')
+        if extras.intersection(visual_map):parts.append('%d 项图表或公式'%len(extras.intersection(visual_map)))
+        if not new and not added_extras:raise ValueError('没有识别到可对齐的内容，请检查模型输出的分区标题。')
+        if rows and len(remaining)<=len(rows) and 'guide' in associated:
+            return dict(effort=used,message='伴读已保存',version=key,count=len(new),pending=parts)
+        raise ValueError('、'.join(parts)+'未能可靠对齐。已保存其余内容，可在伴读设置中补读。')
+    if full:
+        return dict(effort=used,message='已完成逐段伴读、全局导读和 %d 项图表公式'%len(catalog)+('' if active else '，可在「版本与进度」中查看'),version=key,count=len(new))
+    return dict(effort=used,message='已生成 %d 条伴读'%len(new)+('' if active else '，可在「版本与进度」中查看'),version=key,count=len(new))
+
+# Separate, content-addressed results. Opening a paper never starts a model.
+def objects(b,rows):
+    path=base(b['id'])/'visuals.json'
+    old=read(path,{})
+    if old.get('format')==6 and old.get('sha256')==b['sha256']:return old['items']
+    from visuals import detect
+    fitz=pdf()
+    with fitz.open(b['path']) as doc:items=detect(doc,rows,fitz)
+    write(path,dict(format=6,sha256=b['sha256'],items=items))
+    return items
+def insight_path(i):return base(i)/'insights.json'
+def obj_schema(**kw):
+    return dict(type='object',additionalProperties=False,required=list(kw),properties=kw)
+
+def chapter_text(data):
+    return SOURCE_RULE+'\n'+pack(data)
+def guided(b,rows,items):
+    from flow import GUIDE_RULE,guide_media,NO_IMAGES
+    guide_prompt='\n'.join([prompt('guide'),GUIDE_RULE,guide_media(items),NO_IMAGES])
+    if not rows:raise ValueError('没有可读取的正文。扫描件可用「框选」伴读局部内容。')
+    text=dict(type='string')
+    jump=obj_schema(target=text,reason=text)
+    form=obj_schema(thesis=text,motivation=text,novelty=text,evidence=text,limits=text,links=dict(type='array',items=jump))
+    targets={x['id']:x for x in rows+items}
+    data=dict(title=b['title'],toc=index(b)['toc'][:180],visuals=[[v['id'],v['label'],v['caption'][:90]] for v in items][:300])
+    parts=[];chunk=[];size=0
+    for r in rows:
+        for start in range(0,len(r['text']),20000):
+            t=r['text'][start:start+20000]
+            if size+len(t)>105000:
+                parts.append(chunk);chunk=[];size=0
+            chunk.append([r['id'],t]);size+=len(t)+20
+    if chunk:parts.append(chunk)
+    if not parts:raise ValueError('没有可读取的正文。')
+    if len(parts)==1:data['blocks']=parts[0]
+    else:
+        data['sections']=[]
+        for j,part in enumerate(parts):
+            output(progress='梳理论证与证据 · %d / %d'%(j+1,len(parts)))
+            q='帮我记下这部分的主要思路和依据，附上对应的原文 ID，供后面串读全文。\n'
+            brief,_=run_reader(q+chapter_text(dict(title=b['title'],blocks=part)))
+            data['sections'].append(brief[:4500])
+    output(progress='撰写全局导读')
+    q=guide_prompt+'\nlinks 至少给一处原文位置，target 填所给段落或图表 ID，reason 写推荐理由。不适用的栏目可留空。\n'
+    raw,model=run_reader(q+chapter_text(data),structured=True,form=form)
+    doc=json.loads(raw,object_pairs_hook=unique)
+    links=[];seen=set()
+    for j in doc.get('links',[]):
+        key=j.get('target')
+        if key not in targets or key in seen or not isinstance(j.get('reason'),str) or not j['reason'].strip():continue
+        links.append(dict(target=key,reason=j['reason'].strip()[:260],page=targets[key]['page']))
+        seen.add(key)
+    if not links:raise ValueError('导读没有返回可定位的阅读建议，未保存。请重试。')
+    return model,doc,links[:5],[('thesis','核心观点'),('motivation','研究动机'),('novelty','关键创新'),('evidence','核心证据'),('limits','局限性')]
+def visual_images(b,item):
+    n=item['page'];fitz=pdf()
+    with fitz.open(b['path']) as doc:
+        p=doc[n-1];w=p.rect.width;h=p.rect.height
+        a,y,c,z=item['rect']
+        clip=fitz.Rect(max(0,a-.006)*w,max(0,y-.01)*h,min(1,c+.006)*w,min(1,z+.01)*h)
+        scale=min(4.5,2200/max(clip.width,clip.height))
+        crop=p.get_pixmap(matrix=fitz.Matrix(scale,scale),clip=clip,alpha=False,annots=False).tobytes('png')
+        zoom=min(2.1,1500/max(w,h))
+        page=p.get_pixmap(matrix=fitz.Matrix(zoom,zoom),alpha=False,annots=False).tobytes('png')
+    return {0:crop,n:page}
+def visual_references(rows,item):
+    n=item['page'];refs=[]
+    if item['kind']!='crop':
+        token={'equation':r'\(', 'table':r'(?:Table|表)\s*','figure':r'(?:Fig(?:ure)?\.?|图)\s*','algorithm':r'(?:Algorithm|Alg\.?|算法)\s*'}[item['kind']]
+        pat=re.compile(token+re.escape(item['label'].split()[-1])+r'\b',re.I)
+        refs=[[r['id'],r['text'][:900]] for r in rows if r['id']!=item['anchor'] and pat.search(r['text'])][:8]
+    return refs
+def visual_read(b,rows,item):
+    if engine!='codex':raise ValueError('图表和公式需要看原图，请在阅读 Agent 中选择支持图片的 Codex。')
+    n=item['page']
+    context=[[r['id'],r['text'][:2600]] for r in rows if abs(r['page']-n)<=1]
+    refs=visual_references(rows,item)
+    q=prompt('visual')+'\n第一张图是选区，第二张是原页。kind 填 equation、table、figure 或 algorithm。算法整块解释输入、主要步骤和输出。不适用的栏目可留空。\n'
+    context_data=dict(title=b['title'],selection=item,references=refs,nearby=context)
+    if len(pack(context_data))>65000:
+        context_data['nearby']=[[r['id'],r['text'][:1200]] for r in rows if r['page']==n][:160]
+    text=dict(type='string')
+    form=obj_schema(kind=dict(type='string',enum=['figure','table','equation','algorithm']),claim=text,purpose=text,reading=text,details=text,limits=text)
+    raw,model=run_reader(q+chapter_text(context_data),structured=True,images=visual_images(b,item),form=form)
+    doc=json.loads(raw,object_pairs_hook=unique)
+    eq=doc.get('kind')=='equation' or item['kind']=='equation'
+    fields=[('claim','直观含义'),('purpose','在算法中的作用'),('reading','符号与变量'),('details','推导过程'),('limits','成立条件')] if eq else [('claim','作者的结论'),('purpose','想验证什么'),('reading','怎么看'),('details','关键细节'),('limits','证据能支持到哪里')]
+    if item['kind']=='algorithm' or doc.get('kind')=='algorithm':
+        fields=[('claim','算法思路'),('purpose','目标'),('reading','输入与输出'),('details','关键步骤'),('limits','适用条件')]
+    return model,doc,[],fields
+def insight(b,a):
+    i=b['id'];path=insight_path(i)
+    if a.cmd=='insights':return read(path,dict(paper=i,records=[]))
+    rows=source(b)
+    items=objects(b,rows)
+    if a.cmd=='visuals':return dict(items=items)
+    item=None
+    if a.cmd=='explain':
+        from visuals import manual
+        item=next((v for v in items if v['id']==a.target),None) or manual(a.target,b['pages'])
+        output(progress='正在伴读 · '+item['label'])
+        model,data,links,fields=visual_read(b,rows,item)
+    else:model,data,links,fields=guided(b,rows,items)
+    sections=[]
+    for key,label in fields:
+        v=data.get(key)
+        if v is None or isinstance(v,str) and not v.strip():continue
+        if not isinstance(v,str) or len(v.strip())>9000:raise ValueError('生成内容缺少有效的「'+label+'」，未保存，请重试。')
+        sections.append(dict(title=label,text=v.strip()))
+    if not sections:raise ValueError('没有收到解读内容，请重试。')
+    record=dict(id=uuid.uuid4().hex[:16],target=item['id'] if item else 'guide',item=item,sections=sections,links=links,created=time.time(),agent=agent,model=model,effort=used)
+    with lock():
+        saved=read(path,dict(paper=i,records=[]))
+        if saved['paper']!=i:raise ValueError('论文编号不匹配。')
+        saved['records'].append(record)
+        write(path,saved)
+    return dict(message='已保存'+('图表或公式伴读' if item else '全局导读'),version=record['id'])
+
+def stop(*args):raise SystemExit(130)
+
+def main():
+    parser=argparse.ArgumentParser(prog='bandu',description='伴读 · 本机论文库与逐段伴读接口。用 bandu prompt 读取写作规范')
+    sub=parser.add_subparsers(dest='cmd',required=True)
+    ls=sub.add_parser('list',help='列出本地论文、类别和 ID')
+    ls.add_argument('--category');ls.add_argument('--unassigned',action='store_true')
+    pr=sub.add_parser('prompt',help='打印当前 Agent 任务说明或提示词')
+    pr.add_argument('mode',nargs='?',choices=PROMPT_MODES+('all',),default='reading')
+    pr.add_argument('--style',action='store_true',help='仅返回可编辑的写作提示词')
+    pr.add_argument('--default',action='store_true',help='查看内置默认值')
+    settings=sub.add_parser('prompt-settings',help='读取伴读的高级提示词选项')
+    settings.add_argument('--paper',help='返回本篇正文范围建议')
+    settings.add_argument('--save',action='store_true',help='从标准输入保存 prompts 和 original')
+    ca=sub.add_parser('classify',help='按论文 ID 批量设置主题，默认不改变已有分类')
+    ca.add_argument('file',nargs='?',default='-');ca.add_argument('--replace',action='store_true');ca.add_argument('--dry-run',action='store_true')
+    sub.add_parser('sync',help='同步论文库主文件夹')
+    sub.add_parser('library-folder',help='查看或设置主文件夹').add_argument('--set',metavar='DIR')
+    sub.add_parser('organize',help='预览按主题整理的方案').add_argument('--apply',metavar='TOKEN',help='确认应用刚才预览的方案')
+    add=sub.add_parser('add',help='导入 PDF 文件、目录或 arXiv 链接')
+    add.add_argument('paths',nargs='+')
+    add.add_argument('--attachment',action='append',default=[],help=argparse.SUPPRESS)
+    rename=sub.add_parser('rename',help='更改论文库中的名称，保留 PDF 文件名')
+    rename.add_argument('paper');rename.add_argument('title')
+    add.add_argument('--progress',action='store_true',help='逐行返回下载进度与导入结果')
+    sub.add_parser('agents',help='列出本机可用的命令行入口和缓存的 Codex 模型')
+    def add_reader(cmd):
+        cmd.add_argument('--runner',help='明确指定 Agent 可执行文件的绝对路径')
+        cmd.add_argument('--reader-model',default='',help='Codex 模型或 agy models 输出的完整模型 ID')
+        cmd.add_argument('--effort',choices=('default',)+LEVELS,help='Codex 思考强度，default 使用模型默认，省略时沿用 low')
+        cmd.add_argument('--options',default='',help='其他文本 Agent 的命令行参数')
+    add_reader(sub.add_parser('test-agent',help='发送 Hello，验证模型回复，不读取论文'))
+    for op,title in [('versions','列出伴读版本'),('switch','切换伴读版本'),('ask','通过 Codex 追问，输入为 JSON'),('generate','通读论文并由独立会话对齐伴读')]:
+        cmd=sub.add_parser(op,help=title);cmd.add_argument('paper')
+        if op in ('ask','generate'):add_reader(cmd)
+        if op=='switch':cmd.add_argument('version')
+        if op=='generate':
+            g=cmd.add_mutually_exclusive_group()
+            g.add_argument('--id');g.add_argument('--page',type=int)
+            g.add_argument('--pages',help='仅讲解指定的 PDF 页，例如 2-8 或 5，保留全文上下文')
+            cmd.add_argument('--expected-end',type=int,help=argparse.SUPPRESS)
+            g.add_argument('--main-text',action='store_true',help='只读正文，排除致谢、文献、附录与补充材料')
+            g.add_argument('--before-appendix',action='store_true',help='只读到附录前一页')
+            cmd.add_argument('--new',action='store_true');cmd.add_argument('--version')
+            cmd.add_argument('--include-crop',action='append')
+            cmd.add_argument('--prompt-overrides',action='store_true',help='从标准输入接收本次提示词 JSON')
+    for cmd,helptext in [('read','读取段落、原文和已有伴读'),('write','写入逐段伴读，格式和写法见 bandu prompt'),('prepare','建立段落索引')]:
+        p=sub.add_parser(cmd,help=helptext);p.add_argument('paper')
+        if cmd in ('read','write'):p.add_argument('--version')
+        if cmd=='read':
+            p.add_argument('--paragraphs',action='store_true',help='按当前段落索引读取，排除旧版合并条目')
+            p.add_argument('--page',type=int);p.add_argument('--end',type=int)
+            p.add_argument('--id');p.add_argument('--missing',action='store_true');p.add_argument('--legacy',action='store_true');p.add_argument('--ungrouped',action='store_true')
+        if cmd=='write':
+            p.add_argument('--effort',choices=('', 'default')+LEVELS,default='',help='仅记录本版采用的思考强度')
+            p.add_argument('--agent');p.add_argument('--scope');p.add_argument('--model');p.add_argument('--new',action='store_true',help='以本次提交独立成版，不继承原有条目')
+            p.add_argument('file',nargs='?',default='-');p.add_argument('--replace',action='store_true');p.add_argument('--dry-run',action='store_true')
+    for op,title in [('visuals','列出论文的图、表和公式'),('guide','生成全局导读'),('explain','伴读指定图表、公式或框选区域'),('insights','读取全局导读及图表公式的历史版本')]:
+        cmd=sub.add_parser(op,help=title);cmd.add_argument('paper')
+        if op=='explain':cmd.add_argument('target')
+        if op in ('guide','explain'):add_reader(cmd)
+    agy=sub.add_parser('agy-models',help='列出 Antigravity CLI 可选的模型和强度')
+    agy.add_argument('--runner',required=True)
+    a=parser.parse_args()
+    if a.cmd=='agy-models':return agy_catalog(Path(a.runner).expanduser())
+    if a.cmd=='agents':return discover()
+    if a.cmd in ('ask','generate','test-agent','guide','explain'):
+        signal.signal(signal.SIGTERM,stop);configure(a)
+        if a.cmd=='test-agent':return check()
+    if a.cmd=='prompt-settings':
+        settings=prompt_settings(json.load(sys.stdin) if a.save else None)
+        if a.paper:
+            b=book(a.paper)
+            data=index(b);appendix=appendix_page(b,data)
+            settings.update(mainText=main_text(b,data,appendix),appendixPage=appendix)
+        return settings
+    if a.cmd=='prompt':
+        if a.style and a.mode=='all':raise ValueError('请指定单个提示词。')
+        print(prompt(a.mode,a.style,a.default))
+        sys.exit(0)
+    if a.cmd=='list':return list_items(a.category,a.unassigned)
+    if a.cmd=='rename':return rename_paper(a.paper,a.title)
+    if a.cmd=='classify':return classify(payload(a),a.replace,a.dry_run)
+    if a.cmd=='library-folder':
+        with lock():
+            folder=shelf.base_folder(root)
+            if a.set is not None:
+                folder=shelf.validate(Path(a.set).expanduser().resolve())
+                if not folder.is_dir():raise ValueError('请先选择已有文件夹')
+            if a.set is not None or not (root/'library-root.json').exists():
+                write(root/'library-root.json',dict(path=str(folder)))
+            return dict(path=str(folder))
+    if a.cmd=='organize':
+        with lock():
+            return shelf.organize(shelf.base_folder(root),read(lib,[]),a.apply,sha,lambda books:write(lib,books))
+    if a.cmd=='sync':
+        folder=shelf.validate(shelf.base_folder(root))
+        folder.mkdir(parents=True,exist_ok=True)
+        return scan([folder])
+    if a.cmd=='add':
+        if a.progress:return dict(imported=scan(a.paths,lambda status:output(progress=status),attachments=a.attachment))
+        return scan(a.paths,attachments=a.attachment)
+    b=book(a.paper)
+    if a.cmd in ('visuals','guide','explain','insights'):return insight(b,a)
+    if a.cmd=='versions':return versions(b['id'])
+    if a.cmd=='switch':return versions(b['id'],a.version)
+    if a.cmd in ('ask','generate'):
+        signal.signal(signal.SIGTERM,stop)
+        return ask(b,json.load(sys.stdin)) if a.cmd=='ask' else generate(b,a)
+    if a.cmd=='write':
+        return submit(b,payload(a),a.replace,a.dry_run,a.agent,a.version,a.scope,a.model,a.new,a.effort)
+    obj=index(b)
+    if a.cmd=='prepare':return dict(paper=b['id'],count=len(obj['blocks']))
+    notes=read(base(b['id'])/'notes.json',{}) if a.legacy else {}
+    ver=select_version(archive(b['id']),a.version)
+    if a.paragraphs:ver=dict(ver,units=compatible(obj,ver))
+    elif ver['id'] in obj.get('legacyVersions',[]):obj=dict(obj,blocks=obj['legacyBlocks'])
+    wanted=paragraph_ids(b,obj['blocks'])
+    mapping={} if a.legacy else {k:u for u in ver['units'] for k in u['ids']}
+    if a.id and not any(r['id']==a.id for r in obj['blocks']):raise ValueError('无效段落')
+    rows=[];units={}
+    for r in obj['blocks']:
+        key=r['id'];u=mapping.get(key)
+        if a.page is not None and not any(a.page<=part['page']<=(a.end or a.page) for part in [r]+r.get('parts',[])):continue
+        if a.id and key!=a.id:continue
+        if (a.missing and (key in notes or u)) or (a.ungrouped and u):continue
+        if u:units[u['ids'][0]]=u
+        zh=(u['claim']+'\n'+u['detail']).strip() if u else notes.get(key,'')
+        rows.append(dict(id=key,page=r['page'],text=r['text'],paragraph=key in wanted,zh=zh,unit=u['ids'][0] if u else None))
+    return dict(paper=b['id'],title=b['title'],file=b['path'],category=b.get('category','未分类'),blocks=rows,units=list(units.values()),version=None if a.legacy else metadata(ver))
+if __name__=='__main__':
+    try: print(json.dumps(main(),ensure_ascii=False))
+    except Exception as e: print(str(e),file=sys.stderr);sys.exit(1)
