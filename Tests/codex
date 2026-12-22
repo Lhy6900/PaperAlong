@@ -23,10 +23,17 @@ for line in sys.stdin:
         turn=str(idx)
         send(id=idx,result=dict(turn={'id':turn}))
         text=p['input'][0]['text']
+        ask='"question":' in text and '"@paper"' in text
         if probe:
             assert p['input']==[{'type':'text','text':'Hello'}] and 'outputSchema' not in p
             assert p.get('effort') not in ('medium','high','xhigh')
             text='Hello! Reply only OK.'
+        elif ask:
+            notice=dict(type='agentMessage',id='notice',phase='commentary')
+            event('item/started',item=notice)
+            event('item/agentMessage/delta',itemId='notice',delta='核对原文')
+            event('item/completed',item=dict(notice,text='核对原文。'))
+            event('item/reasoning/textDelta',delta='should-not-appear')
         elif 'outputSchema' not in p:
             if not paper:
                 assert '【全局导读】' in text and '【逐段伴读】' not in text
@@ -37,10 +44,13 @@ for line in sys.stdin:
                 assert '【逐段伴读】' in text and '【全局导读】' not in text
                 assert len(p['input'])==1 and '\n¶ ' not in text
                 text+='\n'+paper
-        reply=subprocess.run([runner],text=True,input=text,capture_output=True,check=True).stdout
+        reply='这是一条完整的追问回复。' if ask else subprocess.run([runner],text=True,input=text,capture_output=True,check=True).stdout
         item=dict(type='agentMessage',id='item',phase='final_answer')
         event('item/started',item=item)
         for offset in range(0,len(reply),4):
             event('item/agentMessage/delta',itemId='item',delta=reply[offset:offset+4])
         event('item/completed',item=dict(item,text=reply))
+        for n in (3,9,9):
+            event('thread/tokenUsage/updated',tokenUsage=dict(total=dict(totalTokens=50000),
+                last=dict(inputTokens=7,cachedInputTokens=3,outputTokens=n,reasoningOutputTokens=1,totalTokens=7+n)))
         event('turn/completed',turn={'id':turn,'status':'completed'})

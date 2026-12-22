@@ -5,7 +5,7 @@
 <h1 align="center">伴读 · PaperAlong</h1>
 
 <p align="center">
-  <strong><a href="https://github.com/Zian-0427/PaperAlong/releases/download/v1.0/PaperAlong-1.0.dmg">下载 macOS 版 · 1.0</a></strong>　·　
+  <strong><a href="https://github.com/Zian-0427/PaperAlong/releases/download/v1.1/PaperAlong-1.1.dmg">下载 macOS 版 · 1.1</a></strong>　·　
   <a href="docs/assets/PaperAlong-1.0.mp4?raw=true">▶ 完整宣传片 · 1 分 10 秒</a>　·　
   <a href="docs/first-paper.md">使用指南</a>　·　
   <a href="README.en.md">English</a>
@@ -47,11 +47,14 @@
 1. **一键伴读**　先生成全局导读，梳理问题、方法和证据。你可以先读起来，后续讲解会陆续出现。
 2. **逐段伴读**　中文讲解按原文顺序逐段展开。点讲解的页码跳回原文，选中原文也能找到对应的讲解。
 3. **图表与公式**　按论文顺序看图、表、编号公式和算法。整段伪代码放在一起讲，方便对照每一步。
-4. **追问这段**　选中一段，按 `⌘J` 直接问。伴读会带上相关上下文，对话也会跟着这篇论文保存。
+4. **追问这段**　选中一段，按 `⌘J` 直接问。伴读会带上相关上下文，对话也会跟着这篇论文保存。拖动左侧刻度，就能回到之前的某一问。
+5. **论文库**　支持 PDF、Word 和 arXiv 链接。让 AI 按主题整理论文，先预览分类和文件去向，确认后再移动。
 
 ## 安装
 
-[下载 PaperAlong 1.0](https://github.com/Zian-0427/PaperAlong/releases/download/v1.0/PaperAlong-1.0.dmg)，打开 DMG，把「伴读」拖进「应用程序」。支持 macOS 14 及以上的 Apple 芯片和 Intel Mac，已内置 Python 和 PDF 组件，无需编译。
+[下载 PaperAlong 1.1](https://github.com/Zian-0427/PaperAlong/releases/download/v1.1/PaperAlong-1.1.dmg)，打开 DMG，把「伴读」拖进「应用程序」。支持 macOS 14 及以上的 Apple 芯片和 Intel Mac，已内置 Python 和 PDF 组件，无需编译。
+
+**从 1.0 升级**　退出伴读，用新版替换「应用程序」里的旧版。原有论文、讲解和追问会保留。今后可在「伴读 → 检查更新…」里升级。[查看 1.1 更新](docs/releases/v1.1.md)
 
 安装包采用本地签名，尚未经过 Apple 开发者分发签名和公证，macOS 可能会阻止打开。[安装说明与校验值](docs/first-paper.md) · [Apple 安全说明](https://support.apple.com/zh-cn/102445)
 

@@ -59,7 +59,7 @@ cli="$PWD/build/伴读.app/Contents/Resources/bandu"
 
 ## 制作通用安装包
 
-日常阅读直接[下载 DMG](https://github.com/Zian-0427/PaperAlong/releases/download/v1.0/PaperAlong-1.0.dmg)。上面的 `build.sh` 面向开发者，构建速度较快，使用开发工具中的 Python。需要制作完整安装包时，在仓库根目录运行以下命令。
+日常阅读直接[下载 DMG](https://github.com/Zian-0427/PaperAlong/releases/download/v1.1/PaperAlong-1.1.dmg)。上面的 `build.sh` 面向开发者，构建速度较快，使用开发工具中的 Python。需要制作完整安装包时，在仓库根目录运行以下命令。
 
 ```sh
 chmod +x scripts/build.sh scripts/test.sh Tests/codex Tests/runner.py Source/bandu
@@ -67,6 +67,34 @@ chmod +x scripts/build.sh scripts/test.sh Tests/codex Tests/runner.py Source/ban
 PYTHONPATH="$PWD/.build/dmg-tools" /usr/bin/python3 -B scripts/package.py
 ```
 
-脚本校验并展开 Python 官方安装包，无需在系统中安装它。它合并两种架构的 PyMuPDF 模块，编译 Swift 界面和隔离的 CPython 启动器，运行离线测试，再制作并验证 `dist/PaperAlong-1.0.dmg`。测试脚本也可接收已挂载的应用绝对路径，例如 `./scripts/test.sh "/Volumes/PaperAlong 1.0/伴读.app"`。
+脚本校验并展开 Python 官方安装包，无需在系统中安装它。它合并两种架构的 PyMuPDF 模块，编译 Swift 界面和隔离的 CPython 启动器，运行离线测试，再制作并验证 `dist/PaperAlong-1.1.dmg`。测试脚本也可接收已挂载的应用绝对路径，例如 `./scripts/test.sh "/Volumes/PaperAlong 1.1/伴读.app"`。
 
 脚本仅进行本地签名，不会申请 Developer ID、提交公证或上传文件。测试通过不会自动替换首页提供的安装包。更新发布文件时，请同时更新下载链接、`downloads/SHA256SUMS.txt`、第三方组件说明与版本记录。
+
+## 发布应用内更新
+
+1.1 开始，正式版的「检查更新…」从 GitHub Releases 查询最新正式标签。1.0 仍需手动安装一次。预览版只检查，不会替换正式应用。
+
+维护者在制作完通用 DMG 后执行以下命令。请使用与应用内公钥配对的原始发布密钥，并提前在安全位置备份。一般开发和离线测试无需签名密钥。
+
+```sh
+xcrun swift scripts/sign-update.swift dist/PaperAlong-1.1.dmg
+xcrun swiftc Source/ReleasePackage.swift Tests/Updates.swift -o .build/test-update
+.build/test-update dist/PaperAlong-1.1.dmg 1.1
+```
+
+将 `PaperAlong-1.1.dmg` 和 `PaperAlong-1.1.dmg.sig` 一起作为 `v1.1` 正式版附件。应用会核对签名、包标识、版本和代码签名，然后在任务结束后重启。安装和回滚只操作应用包，保留用户资料目录。
+
+独立分发的分支可用 `xcrun swift scripts/sign-update.swift --init` 生成自己的本地发布密钥。首次运行只输出公钥，已有密钥时不会覆盖。私钥保存在仓库外的 `~/Library/Application Support/PaperAlong-Release/`。请在构建前将分支的公钥和仓库名写入 `Source/ReleasePackage.swift`。切勿将私钥上传或放入安装包。应用内更新签名与 Apple Developer ID、公证各自独立。
+
+## 全局追问压力测试
+
+在 macOS 登录会话中执行。测试编译临时副本，使用离屏窗口、模拟 CLI 和 11 轮合成回答，结束后删除临时测试资料。三种命令分别检查长等待后续问、拖动刻度回看旧问题，以及超长纯文本。
+
+```sh
+/usr/bin/python3 Tests/Chat/run.py --latest --wait 60
+/usr/bin/python3 Tests/Chat/run.py --ticks --wait 8
+/usr/bin/python3 Tests/Chat/run.py --plain --size 20 --latest
+```
+
+每个阶段输出主线程 10 毫秒定时器的响应间隔、进程内存、排版视图数量和当前问题。测试另会核对正文、公式、表格、选中问题与残留任务。比较不同版本时，请使用相同测试参数并避开并发编译。

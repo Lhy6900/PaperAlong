@@ -41,7 +41,7 @@ def stamp(path):
     s=path.stat()
     return str(s.st_size)+'-'+str(s.st_mtime_ns)
 
-def transfer(src,dst,digest,sha,move=False):
+def transfer(src,dst,digest,sha,move=False,checkpoint=None):
     """No replacement. A managed move keeps its old link until catalog commit."""
     dst.parent.mkdir(parents=True,exist_ok=True)
     if dst.parent.resolve()!=dst.parent:raise ValueError('目标目录已变化')
@@ -54,7 +54,11 @@ def transfer(src,dst,digest,sha,move=False):
         out=dst.open('xb')
         try:
             with out:
-                shutil.copyfileobj(f,out,1024*1024)
+                while True:
+                    if checkpoint:checkpoint()
+                    chunk=f.read(1024*1024)
+                    if not chunk:break
+                    out.write(chunk)
                 out.flush();os.fsync(out.fileno())
             if sha(dst)!=digest:raise ValueError('复制校验失败')
         except BaseException:
@@ -80,13 +84,18 @@ def suggest(b):
         if re.search(pattern,title,re.I):return name
     return '未分类'
 
-def plan(folder,books):
+def plan(folder,books,categories=None):
     validate(folder)
     rows=[];used=set()
     for b in sorted(books,key=lambda b:b['id']):
-        cat=suggest(b)
+        if categories is None:cat=suggest(b)
+        else:
+            if b['id'] not in categories:continue
+            cat=categories[b['id']]
+            if not isinstance(cat,str) or not cat or clip(clean(cat),120)!=cat:
+                raise ValueError('分类名称无效，请重新整理。')
         src=Path(b['path'])
-        item=dict(id=b['id'],title=b['title'],category=cat,oldPath=b['path'],newPath='',action='skip',signature='')
+        item=dict(id=b['id'],title=b['title'],category=cat,oldCategory=b.get('category') or '未分类',oldPath=b['path'],newPath='',action='skip',signature='')
         rows.append(item)
         if not src.is_file() or src.is_symlink() or src.resolve()!=src:continue
         item['signature']=stamp(src)
@@ -103,11 +112,12 @@ def plan(folder,books):
             action='move' if inside else 'copy'
         item.update(newPath=str(dst),action=action)
     result=dict(path=str(folder),rows=rows)
+    if categories is not None:result['categories']=categories
     result['token']=hashlib.sha256(json.dumps(result,sort_keys=True).encode()).hexdigest()
     return result
 
-def organize(folder,books,token,sha,commit):
-    preview=plan(folder,books)
+def organize(folder,books,token,sha,commit,categories=None):
+    preview=plan(folder,books,categories)
     if token is None:return preview
     if token!=preview['token']:raise ValueError('论文库或文件已变化，请重新预览后再整理。')
     catalog={b['id']:b for b in books}

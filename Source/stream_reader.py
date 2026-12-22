@@ -1,7 +1,8 @@
 """Resumable isolated Codex sessions for reading and paragraph alignment."""
 import contextlib,json,os,re,select,signal,subprocess,tempfile,time
 from pathlib import Path
-from flow import SAFETY
+from flow import SAFETY,MAP_ROLE
+from token_usage import ledger
 from sessions import missing_session
 
 def probe_args(env):
@@ -38,7 +39,7 @@ class Reader:
             self.proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                  cwd=self.cwd,env=env,start_new_session=True)
             self.deadline=time.monotonic()+25
-            self.rpc('initialize',dict(clientInfo=dict(name='bandu',title='伴读',version='1.0')))
+            self.rpc('initialize',dict(clientInfo=dict(name='bandu',title='伴读',version='1.1')))
             self.send(method='initialized',params={})
             params=dict(cwd=str(self.cwd),sandbox='read-only',approvalPolicy='never',ephemeral=self.session is None,
                 baseInstructions=self.role if self.probe else self.role+' '+SAFETY)
@@ -101,7 +102,7 @@ class Reader:
             if ev.get('id')!=self.count:continue
             if 'error' in ev:raise ValueError('Codex 请求失败：'+str(ev['error'].get('message',''))[:160])
             return ev['result']
-    def turn(self,question,images=None,schema=None,emit=None):
+    def turn(self,question,images=None,schema=None,emit=None,comment=None):
         inputs=[dict(type='text',text=question)]
         for n,image in (images or {}).items():
             path=Path(self.tmp.name)/('page-%s'%n+('.jpg' if image.startswith(b'\xff\xd8') else '.png'));path.write_bytes(image)
@@ -111,26 +112,43 @@ class Reader:
         if schema is not None:params["outputSchema"]=schema
         if self.effort!='default':params['effort']=self.effort
         if self.report:self.report('sending')
+        keyRole='对齐' if self.role==MAP_ROLE else ('拾遗' if self.role.startswith('你是拾遗') else None)
+        call=ledger.begin(keyRole)
         turn=self.rpc('turn/start',params)['turn']
         if self.report:self.report('accepted')
-        parts={};phases={};final='';streamed=''
+        parts={};phases={};final='';streamed='';notices={}
         while True:
             ev=self.event();k=ev.get('method');p=ev.get('params') or {}
             if p.get('threadId')!=self.thread or p.get('turnId',turn['id'])!=turn['id']:continue
+            if k=='thread/tokenUsage/updated':
+                # 'total' also includes earlier turns when resuming the paper.
+                ledger.update(call,(p.get('tokenUsage') or {}).get('last'))
+                continue
             if k=='error' and p.get('willRetry') and self.report:
                 self.report('retry')
             if k=='item/started' and p['item']['type']=='agentMessage':
                 item=p['item'];phases[item['id']]=item.get('phase')
             elif k=='item/agentMessage/delta':
                 key=p['itemId']
-                if phases.get(key)=='commentary':continue
+                if phases.get(key)=='commentary':
+                    if comment:
+                        if key not in notices and notices:comment('\n')
+                        notices[key]=notices.get(key,'')+p['delta']
+                        comment(p['delta'])
+                    continue
                 parts.setdefault(key,[]).append(p['delta'])
                 if self.report and phases.get(key)=='final_answer':self.report('output',p['delta'])
                 if emit and phases.get(key)=='final_answer':
                     emit(p['delta']);streamed+=p['delta']
             elif k=='item/completed' and p['item']['type']=='agentMessage':
                 item=p['item']
-                if item.get('phase')=='commentary':
+                if (item.get('phase') or phases.get(item['id']))=='commentary':
+                    if comment:
+                        key=item['id']
+                        if key not in notices and notices:comment('\n')
+                        seen=notices.get(key,'')
+                        notices[key]=item.get('text') or ''.join(parts.get(key,[])) or seen
+                        if notices[key].startswith(seen):comment(notices[key][len(seen):])
                     parts.pop(item['id'],None)
                 else:
                     final=item.get('text') or ''.join(parts.get(item['id'],[]))

@@ -20,9 +20,24 @@ struct ReadingPlan {
         paragraphs=version?.units.filter(store.isParagraph).count ?? store.totalUnits
         visuals=links.keys.filter{$0 != "guide"}.count
         guide=links["guide"] != nil
-        missing=store.pendingParagraphs
+        var gaps=store.pendingParagraphs
+        if let aliases=store.index.mergedAnchors,store.index.layout != 5,!aliases.isEmpty {
+            // A note covering just one line of an old list item is incomplete.
+            let covered=Set((version?.units ?? []).flatMap(\.ids))
+            var needed=Set(gaps.map{aliases[$0] ?? $0})
+            for (source,target) in aliases where covered.contains(source) || covered.contains(target) {
+                if let block=store.byID[target],store.inReadingScope(block.page,target) {needed.insert(target)}
+            }
+            gaps=store.index.blocks.compactMap{needed.contains($0.id) ? $0.id:nil}
+        }
+        missing=gaps
         var pending=Set(version?.pendingInsights ?? [])
         if hasVersion {
+            let records=Dictionary(store.insights.map{($0.id,$0)},uniquingKeysWith:{a,_ in a})
+            for v in store.visuals where v.raster==true {
+                if let id=links[v.id],v.needsTranslation(records[id]?.item),
+                   store.inReadingScope(v.page,v.anchor,bottom:v.rect[3]) {pending.insert(v.id)}
+            }
             for crop in store.visuals where (crop.kind=="crop" || crop.kind=="algorithm") && links[crop.id]==nil && crop.rect.count==4 {
                 if store.inReadingScope(crop.page,crop.anchor,bottom:crop.rect[3]) {pending.insert(crop.id)}
             }

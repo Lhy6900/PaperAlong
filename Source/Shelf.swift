@@ -4,6 +4,7 @@ import AppKit
 struct LibraryFolder:Decodable {
     let path:String
 }
+struct OrganizationResult:Decodable {let count:Int;let retained:[String]}
 struct OrganizationPlan:Decodable,Identifiable {
     struct Entry:Decodable,Identifiable {
         let id,title,category,oldPath,newPath,action:String
@@ -11,6 +12,8 @@ struct OrganizationPlan:Decodable,Identifiable {
     }
     let path,token:String
     let rows:[Entry]
+    let categories:[String:String]?
+    var usage:String?
     var id:String {token}
     var changes:Int {rows.filter{$0.action != "skip" && $0.action != "keep"}.count}
     var summary:String {
@@ -47,18 +50,99 @@ extension Store {
             self.proposal=value
         }
     }
+    func previewAIOrganization(all:Bool){
+        guard busy.isEmpty else{return}
+        let agent=ReadingAgent.shared
+        guard agent.ready else{error="请先在阅读页选择可用的 AI 助手。";return}
+        let job=Job()
+        libraryJob=job
+        busy="正在整理分类…"
+        let args=["ai-organize"]+(all ? ["--all"]:[])+agent.flags
+        job.run(args,progress:{[weak self] value in
+            guard let self,!self.libraryCancelling else{return}
+            self.busy=value
+        },usage:{[weak self] value in
+            self?.scanInfo=value
+        }){[weak self] reply,err in
+            guard let self else{return}
+            let cancelled=self.libraryCancelling
+            self.libraryJob=nil
+            self.libraryCancelling=false
+            self.busy=""
+            if cancelled {self.scanInfo="已取消整理，文件和分类保持不变";return}
+            guard var value=reply?.organization,err==nil else{self.error=err ?? "未收到 AI 整理方案";return}
+            value.usage=reply?.usage
+            self.folderPath=value.path
+            self.proposal=value
+        }
+    }
     func applyOrganization(_ plan:OrganizationPlan){
-        struct Result:Decodable {let count:Int;let retained:[String]}
-        run(["organize","--apply",plan.token],status:"正在校验并整理文件…"){data in
-            self.proposal=nil
-            self.refresh()
-            guard let result=try? JSONDecoder().decode(Result.self,from:data) else {self.error="无法读取整理结果，请同步论文库";return}
-            self.scanInfo="已整理 \(result.count) 篇论文"
-            if !result.retained.isEmpty {self.error="以下原件仍保留在原位置：\n"+result.retained.joined(separator:"\n")}
+        guard busy.isEmpty else{return}
+        func finish(_ result:OrganizationResult?,_ issue:String?=nil) {
+            proposal=nil
+            refresh()
+            guard let result else{error=issue ?? "无法读取整理结果，请同步论文库";return}
+            scanInfo="已整理 \(result.count) 篇论文"
+            if !result.retained.isEmpty {error="以下原件仍保留在原位置：\n"+result.retained.joined(separator:"\n")}
+        }
+        let args=["organize","--apply",plan.token]
+        if let categories=plan.categories {
+            guard let data=try? JSONEncoder().encode(categories) else{error="无法读取分类建议";return}
+            busy="正在校验并整理文件…"
+            Job().run(args+["--ai-categories"],data){reply,err in
+                self.busy=""
+                finish(reply?.organized,err)
+            }
+        } else {
+            run(args,status:"正在校验并整理文件…"){data in
+                finish(try? JSONDecoder().decode(OrganizationResult.self,from:data))
+            }
         }
     }
 }
 
+struct LibraryCancel:View {
+    @ObservedObject var s:Store
+    var body:some View {
+        if s.libraryJob != nil {
+            Button("取消"){s.cancelLibraryJob()}.buttonStyle(.link).foregroundStyle(accent)
+                .fixedSize().disabled(s.libraryCancelling)
+        }
+    }
+}
+
+struct AIOrganizationButton:View {
+    @ObservedObject var s:Store
+    @ObservedObject var agent=ReadingAgent.shared
+    @State private var showing=false
+    @State private var all=false
+    var body:some View {
+        Button{all=false;showing=true}label:{
+            Label("AI 整理论文",systemImage:"sparkles").font(.callout.weight(.medium))
+                .padding(.horizontal,10).frame(height:27).background(selectedTint,in:Capsule())
+        }.buttonStyle(.plain).foregroundStyle(accent).disabled(s.books.isEmpty)
+            .popover(isPresented:$showing){
+                let count=s.books.filter{($0.category ?? "未分类")=="未分类"}.count
+                VStack(alignment:.leading,spacing:12){
+                    Label("AI 整理论文",systemImage:"sparkles").font(.headline)
+                    Picker("范围",selection:$all){
+                        Text("未分类 · \(count)").tag(false)
+                        Text("全库 · \(s.books.count)").tag(true)
+                    }.pickerStyle(.segmented).labelsHidden()
+                    Text("只把论文标题、编号和分类发给 \(agent.label)。确认预览后才会调整分类和文件位置。")
+                        .font(.callout).foregroundStyle(muted).fixedSize(horizontal:false,vertical:true)
+                    HStack {
+                        AgentPicker(small:true)
+                        Spacer()
+                        Button("生成预览"){
+                            showing=false
+                            s.previewAIOrganization(all:all)
+                        }.buttonStyle(PrimaryAction()).disabled(!agent.ready || (!all && count==0))
+                    }
+                }.padding(16).frame(width:316)
+            }
+    }
+}
 struct FolderBar:View {
     @ObservedObject var s:Store
     @Environment(\.dismiss) private var dismiss
@@ -72,7 +156,7 @@ struct FolderBar:View {
             Tool(symbol:"arrow.triangle.2.circlepath",hint:"同步主文件夹里的 PDF"){s.scan()}
             Spacer(minLength:4)
             Button{dismiss();s.previewOrganization()}label:{
-                Label("一键整理",systemImage:"square.stack.3d.up").fontWeight(.medium)
+                Label("本地整理",systemImage:"square.stack.3d.up").fontWeight(.medium)
             }.buttonStyle(PrimaryAction()).tint(accent).disabled(s.books.isEmpty)
                 .help("预览按主题分组的新目录，确认后才会整理")
         }.padding(.horizontal,20).frame(height:45).background(accent.opacity(0.05))
@@ -108,11 +192,12 @@ struct OrganizationPreview:View {
         let groups=Dictionary(grouping:matching){$0.action=="skip" ? "缺失文件 · 跳过":$0.category}
         VStack(alignment:.leading,spacing:12){
             HStack {
-                Text("整理预览").font(.title2.bold())
+                Text(plan.categories==nil ? "整理预览":"AI 整理预览").font(.title2.bold())
                 Spacer()
                 Text(plan.summary).foregroundStyle(accent).fontWeight(.medium)
             }
-            Text("沿用已有分类，未分类论文按标题和文件名归类。库内移动，库外复制并保留原件。").foregroundStyle(muted)
+            Text(plan.categories==nil ? "沿用已有分类，未分类论文按标题和文件名归类。库内移动，库外复制并保留原件。":"按 AI 建议调整分类。库内移动，库外复制并保留原件。").foregroundStyle(muted)
+            if let usage=plan.usage {Text(usage).font(.caption).foregroundStyle(muted)}
             HStack {
                 Label(relative(plan.path),systemImage:"folder.fill").lineLimit(1).truncationMode(.middle).help(plan.path)
                 Spacer()
@@ -151,7 +236,7 @@ struct OrganizationPreview:View {
                     Button("接受并整理"){s.applyOrganization(plan)}.buttonStyle(PrimaryAction()).tint(accent)
                 }
             }
-        }.padding(21).frame(width:670,height:520).foregroundStyle(ink).background(paper)
+        }.onAppear{if plan.categories != nil && plan.rows.count<=15 {expanded=Set(groups.keys)}}.padding(21).frame(width:670,height:520).foregroundStyle(ink).background(paper)
             .disabled(!s.busy.isEmpty).interactiveDismissDisabled(!s.busy.isEmpty)
     }
 }

@@ -6,6 +6,13 @@ struct Visual:Decodable,Identifiable {
     let page:Int
     let rect:[Double]
     var members:[String]?
+    var raster:Bool?
+    func needsTranslation(_ previous:Visual?)->Bool {
+        guard raster==true,let old=previous?.rect,old.count==4,rect.count==4 else{return false}
+        let width=max(0,min(rect[2],old[2])-max(rect[0],old[0]))
+        let height=max(0,min(rect[3],old[3])-max(rect[1],old[1]))
+        return width*height<0.8*(rect[2]-rect[0])*(rect[3]-rect[1])
+    }
     var block:Block {Block(id:id,text:caption,page:page,rect:rect,lines:nil)}
     var icon:String {
         switch kind {case "algorithm":return "chevron.left.forwardslash.chevron.right";case "table": return "tablecells";case "equation":return "function";case "crop":return "viewfinder";default:return "photo"}
@@ -58,6 +65,9 @@ extension Store {
         task.run(["visuals",b.id]){[weak self] r,err in
             guard let self,self.book?.id==b.id,self.detection===task else{return}
             self.detection=nil;self.visuals=(r?.items ?? [])+self.visuals.filter{$0.kind=="crop"};self.detectionIssue=err ?? ""
+            if let shown=self.shownVisual,let updated=self.visuals.first(where:{$0.id==shown.id}) {
+                self.shownVisual=updated
+            }
             if !self.insightOpen,self.showExcerpt,let v=self.algorithmByBlock[self.selected] {self.showVisual(v,reveal:false)}
             if self.visualsOpen,self.shownVisual==nil,let first=self.visualList.first {self.showVisual(first,reveal:true)}
         }
@@ -159,7 +169,7 @@ struct VisualIndex:View {
                                             if !v.caption.isEmpty {Text(v.caption).lineLimit(1).font(.caption).foregroundStyle(muted)}
                                         }
                                         Spacer(minLength:2)
-                                        if saved.contains(v.id){Image(systemName:"checkmark.circle.fill").foregroundStyle(accent)}
+                                        if saved.contains(v.id),!v.needsTranslation(s.insight(for:v.id)?.item){Image(systemName:"checkmark.circle.fill").foregroundStyle(accent)}
                                         Text("第 \(v.page) 页").foregroundStyle(muted).fixedSize()
                                     }.padding(9).background(v.page==s.page ? selectedTint:Color.clear,in:RoundedRectangle(cornerRadius:8)).contentShape(Rectangle())
                                 }.buttonStyle(.plain).id(v.id).help(v.caption.isEmpty ? v.title:v.caption)
@@ -415,6 +425,65 @@ private struct AlgorithmSource:View {
     }
 }
 
+// Keep work alive while scrolling a lazy list or reading a different paper.
+private final class FigureTranslations:ObservableObject {
+    static let shared=FigureTranslations()
+    @Published var jobs=[String:Job]()
+    @Published var summaries=[String:String]()
+    func start(_ store:Store,_ item:Visual,key:String){
+        guard jobs[key]==nil,let book=store.book,!store.isGenerating else{return}
+        let agent=ReadingAgent.shared
+        guard agent.ready && agent.isCodex else {
+            store.toast("补译需要读取原图，请在伴读设置中选择 Codex。")
+            return
+        }
+        let edition=store.active
+        let job=Job()
+        jobs[key]=job;summaries[key]=nil
+        let args=["explain",book.id,item.id]+agent.flags
+        job.run(args,usage:{[weak self] text in self?.summaries[key]=text}){[weak self,weak store] result,error in
+            guard let self else{return}
+            self.jobs[key]=nil
+            let cost=self.summaries[key] ?? "用量未返回"
+            self.summaries[key]=error.map{$0+" · "+cost} ?? cost
+            guard let store,store.book?.id==book.id else{return}
+            store.refreshInsights(book,force:true)
+            if let version=result?.version,store.active==edition {
+                store.loadNotes(book)
+                store.insightVersion[item.id]=version
+            }
+        }
+    }
+}
+
+private struct FigureAction:View {
+    @ObservedObject var store:Store
+    @ObservedObject private var translations=FigureTranslations.shared
+    let item:Visual
+    let record:Insight?
+    var body:some View {
+        let key=(store.book?.id ?? "")+"|"+item.id
+        HStack(spacing:8) {
+            if let job=translations.jobs[key] {
+                ProgressView().controlSize(.small)
+                Text("正在读取原图…").foregroundStyle(muted)
+                Button("停止"){job.cancel()}.buttonStyle(.link)
+            } else {
+                Button{translations.start(store,item,key:key)}label:{
+                    Label(record==nil ? "解读此图":"补译此图",systemImage:"character.book.closed")
+                }.buttonStyle(.plain).foregroundStyle(accent).fixedSize()
+                    .disabled(store.isGenerating || store.detection != nil)
+                    .help("用 Codex 单独读取高清原图，翻译图题、坐标轴和图例。保留原解读。")
+                if item.needsTranslation(record?.item) {
+                    Text("已扩大选区，旧解读可能漏图").foregroundStyle(muted)
+                } else if let summary=translations.summaries[key] {
+                    Text(summary).foregroundStyle(muted).lineLimit(2).help(summary)
+                }
+            }
+        }.font(.caption)
+    }
+}
+
 private struct VisualRow:View {
     @ObservedObject var s:Store
     let v:Visual
@@ -439,6 +508,7 @@ private struct VisualRow:View {
                 Spacer(minLength:1)
                 InsightActions(s:s,item:v,record:record)
             }.font(.system(size:14,weight:.medium)).foregroundStyle(accent).buttonStyle(.plain)
+            if ["figure","table","crop"].contains(v.kind) {FigureAction(store:s,item:v,record:record)}
             if v.kind=="algorithm",let book=s.book {AlgorithmSource(book:book,item:v)}
             if let record {
                 InsightContent(s:s,record:record,item:v)

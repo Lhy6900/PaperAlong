@@ -99,7 +99,7 @@ struct ReaderBar:View {
                 .foregroundStyle(accent).background(selectedTint.opacity(editing ? 1:0.57),in:RoundedRectangle(cornerRadius:7))
                 .accessibilityLabel("当前页码")
                 .focused($editing).onSubmit{
-                    if let n=Int(number){s.go(n)}
+                    if let n=Int(number.trimmingCharacters(in:.whitespacesAndNewlines)),n>0,n<=(s.book?.pages ?? 0){s.go(n)}
                     editing=false; number=String(s.page)
                 }.onAppear{number=String(s.page)}.onChange(of:s.page){_,p in number=String(p)}
                 .onChange(of:s.book?.id){_,_ in editing=false;number=String(s.page)}
@@ -177,7 +177,7 @@ struct Reading:View {
                 VStack(spacing:14){
                     Tutor(size:90)
                     Text("打开一篇论文开始阅读").font(.headline).foregroundStyle(ink)
-                    Text("点击左上角「论文库」，或把 PDF 拖到窗口里。").font(.callout).foregroundStyle(muted)
+                    Text("点击左上角「论文库」，或把 PDF、Word 文档拖到窗口里。").font(.callout).foregroundStyle(muted)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).background(ReadingGlow())
             } else if s.historyOpen,let book=s.book {
                 FollowUps(s:s,book:book,index:s.discussions).id(book.id)
@@ -379,12 +379,12 @@ struct Library:View {
                 Button{s.choose()}label:{
                     Label("导入论文",systemImage:"plus").font(.system(size:13,weight:.semibold))
                         .padding(.horizontal,14).frame(height:32)
-                }.buttonStyle(CompanionButtonStyle()).help("导入 PDF 或文件夹")
+                }.buttonStyle(CompanionButtonStyle()).help("导入 PDF、Word 文档或文件夹")
                 Button{s.library=false}label:{
                     Image(systemName:"xmark").font(.system(size:12,weight:.semibold)).foregroundStyle(muted)
                         .frame(width:28,height:28).background(ink.opacity(0.05),in:Circle()).contentShape(Rectangle())
                 }.buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel("关闭论文库").help("关闭")
-            }.padding(.horizontal,17).frame(height:75).background(WindowWash())
+            }.padding(.horizontal,17).frame(height:75).background(WindowWash()).disabled(!s.busy.isEmpty)
             HStack(spacing:0){
                 VStack(spacing:6){
                     ScrollView {
@@ -415,6 +415,7 @@ struct Library:View {
                     Text(group == .all ? "全部论文":group.name).font(.system(size:18,weight:.bold)).lineLimit(1).foregroundStyle(ink)
                     Text("\(rows.count) 篇").foregroundStyle(muted).font(.callout).monospacedDigit()
                     Spacer()
+                    AIOrganizationButton(s:s)
                     Menu {
                         Picker("排序方式",selection:$order){
                             ForEach(LibraryOrder.allCases,id:\.self){item in Text(item.rawValue).tag(item)}
@@ -433,7 +434,7 @@ struct Library:View {
                                 else {Image(systemName:"magnifyingglass").font(.title).foregroundStyle(accent)}
                                 Text(s.books.isEmpty ? "导入第一篇论文":emptyTitle).font(.headline)
                                 if s.books.isEmpty {
-                                    Text("拖入 PDF 或文件夹，或在下方粘贴 arXiv 链接").foregroundStyle(muted)
+                                    Text("拖入 PDF、Word 文档或文件夹，或在下方粘贴 arXiv 链接").foregroundStyle(muted)
                                 } else {
                                     Button("查看全部论文"){filter="";group = .all}
                                 }
@@ -444,18 +445,22 @@ struct Library:View {
                 }.background(card).clipShape(RoundedRectangle(cornerRadius:14))
                     .shadow(color:ink.opacity(0.055),radius:7,y:2).padding([.trailing,.bottom],10)
             }
-            .background(panelTint)
+            .background(panelTint).disabled(!s.busy.isEmpty)
             Divider()
             HStack{
-                if !s.busy.isEmpty {ProgressView().controlSize(.small);Text(s.busy).monospacedDigit().lineLimit(1).foregroundStyle(accent)}
+                if !s.busy.isEmpty {
+                    ProgressView().controlSize(.small)
+                    Text(s.busy).monospacedDigit().lineLimit(1).foregroundStyle(accent)
+                    LibraryCancel(s:s)
+                }
                 else {
-                    Text(s.scanInfo.isEmpty ? "拖入 PDF 附件或文件夹即可加入论文库":s.scanInfo).foregroundStyle(muted).lineLimit(1)
+                    Text(s.scanInfo.isEmpty ? "拖入 PDF、Word 文档或文件夹即可加入论文库":s.scanInfo).foregroundStyle(muted).lineLimit(1)
                 }
                 Spacer()
-                TextField("粘贴 arXiv 链接或编号",text:$s.arxiv).textFieldStyle(.roundedBorder).frame(width:220).onSubmit{addLink()}
-                Button("添加论文"){addLink()}.buttonStyle(PrimaryAction()).disabled(s.arxiv.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                TextField("粘贴 arXiv 链接或编号",text:$s.arxiv).textFieldStyle(.roundedBorder).frame(width:220).onSubmit{addLink()}.disabled(!s.busy.isEmpty)
+                Button("添加论文"){addLink()}.buttonStyle(PrimaryAction()).disabled(!s.busy.isEmpty || s.arxiv.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
             }.padding(.horizontal,19).frame(height:51).background(paper)
-        }.frame(width:805,height:565).foregroundStyle(ink).background(card).tint(accent).disabled(!s.busy.isEmpty)
+        }.frame(width:805,height:565).foregroundStyle(ink).background(card).tint(accent).interactiveDismissDisabled(!s.busy.isEmpty)
         .tourOverlay(s,library:true)
         .paperDrop(s,hovering:$hovering)
         .sheet(item:$commenting){book in PaperComment(book:book)}
@@ -483,6 +488,7 @@ struct Library:View {
     }
 }
 struct Reader:View {
+    @State private var renaming:Book?
     @ObservedObject var s:Store
     @State private var hovering=false
     var body:some View {
@@ -499,18 +505,20 @@ struct Reader:View {
                     .help("打开论文库  ⌘L")
                 ToolbarRule()
                 if let book=s.book {
-                    Button{s.detailBook=book}label:{
-                        HStack(spacing:6){
+                    Button{renaming=book}label:{
                             VStack(alignment:.leading,spacing:2){
                                 Text(book.title).font(.system(size:14,weight:.semibold))
                                     .lineLimit(1).truncationMode(.tail).foregroundStyle(night)
                                 Text([book.category,"\(book.pages) 页",book.author.isEmpty ? nil:book.author].compactMap{$0}.joined(separator:"  ·  "))
                                     .lineLimit(1).font(.system(size:11.5)).foregroundStyle(muted)
-                            }
-                            Image(systemName:"info.circle").foregroundStyle(muted).fixedSize()
-                        }.padding(.horizontal,4).frame(height:42).contentShape(Rectangle())
-                    }.buttonStyle(TouchStyle(scale:0.993)).help(book.title+"\n查看论文详情与文件路径")
-                        .accessibilityLabel(book.title+"，查看论文详情与文件路径")
+                            }.padding(.leading,4).frame(height:42).contentShape(Rectangle())
+                    }.buttonStyle(TouchStyle(scale:0.993)).help(book.title+"\n点击重命名")
+                        .accessibilityLabel(book.title+"，重命名论文").disabled(!s.busy.isEmpty)
+                    Button{s.detailBook=book}label:{
+                        Image(systemName:"info.circle").foregroundStyle(muted).frame(width:22,height:28)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("查看论文详情与文件路径")
+                        .accessibilityLabel("查看论文详情与文件路径")
                         .popover(item:$s.detailBook){b in BookInfo(book:b,s:s)}
                 } else {
                     Text(Brand.title).font(.headline).foregroundStyle(ink)
@@ -548,16 +556,18 @@ struct Reader:View {
                     HStack(spacing:9){
                         if !s.busy.isEmpty {ProgressView().controlSize(.small)}
                         Text(s.busy.isEmpty ? s.message:s.busy).contentTransition(.opacity)
+                        LibraryCancel(s:s)
                     }.padding(.horizontal,20).padding(.vertical,10).background(.regularMaterial,in:Capsule())
                         .overlay(Capsule().stroke(ink.opacity(0.12)))
                         .shadow(color:ink.opacity(0.09),radius:6,y:3)
                         .transition(.opacity.combined(with:.offset(y:9)))
                 }
-            }.padding(.bottom,30).allowsHitTesting(false)
+            }.padding(.bottom,30).allowsHitTesting(s.libraryJob != nil)
                 .respond(to:s.message.isEmpty && s.busy.isEmpty,with:Motion.settle)
         }.tourOverlay(s)
         .paperDrop(s,hovering:$hovering)
         .sheet(isPresented:$s.library){Library(s:s)}
+        .sheet(item:$renaming){book in RenamePaper(s:s,book:book)}
         .sheet(isPresented:$s.advanced){AdvancedOptions(s:s,initial:s.visualsOpen ? "visual":s.guideOpen ? "guide":"reading")}
         .onChange(of:s.error){_,err in
             if !err.isEmpty {DispatchQueue.main.async{let alert=NSAlert();alert.messageText=Brand.title;alert.informativeText=err;alert.runModal();s.error=""}}

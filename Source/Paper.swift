@@ -224,9 +224,13 @@ final class ReaderPDF:PDFView {
         if abs(scaleFactor-scale)>0.001 {scaleFactor=scale}
         repaint()
     }
+    private var pageUpdatePending=false
     @objc func changedPage(){
         repaint()
+        guard !pageUpdatePending,!switching else{return}
+        pageUpdatePending=true
         DispatchQueue.main.async { [weak self] in
+            self?.pageUpdatePending=false
             guard let s=self,!s.switching,let p=s.currentPage,let doc=s.document else{return}
             let idx=doc.index(for:p)
             if idx>=0 && idx<doc.pageCount{s.store?.setPage(idx+1)}

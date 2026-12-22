@@ -7,6 +7,8 @@ struct ReadingMeter:Decodable {
     var readChars:Int?, mapChars:Int?, sample:String?
 }
 final class ReadingRun:ObservableObject {
+    @Published var usage:String?
+    @Published var usageDetail:String?
     @Published var meter=ReadingMeter()
     @Published var stage="连接阅读 Agent"
     @Published var ended:Date?
@@ -21,7 +23,7 @@ final class ReadingRun:ObservableObject {
     // Reconstruct counts from this version only. Never invent a duration after reopening.
     convenience init(_ v:Edition,_ paper:String){
         self.init(v.label,paper)
-        restored=true
+        restored=true;usage=v.usage;usageDetail=v.usageDetail
         versionID=v.id;span=v.pageRange
         ended=started
         let saved=v.insightIds ?? [:], pending=v.pendingInsights ?? []
@@ -59,6 +61,7 @@ final class ReadingRun:ObservableObject {
         if ended != nil{return "上次伴读"}
         if stage=="正在识别正文范围" {return "识别正文范围"}
         if meter.mapState=="retry" || meter.readState=="retry" {return "连接重试中"}
+        if meter.stage=="拾遗" {return "拾遗 · 核对漏段"}
         if meter.stage=="补读",let n=meter.textTotal,let k=meter.textSaved,k<n{return "补读剩余 \(n-k) 段"}
         if meter.stage=="图表与公式" {return "图表 \(meter.visualSaved ?? 0)/\(meter.visualTotal ?? 0)"}
         if meter.stage=="全局导读" {return (meter.mapTime ?? 0) > (meter.readTime ?? 0) ? "对齐导读":"撰写导读"}
@@ -196,6 +199,13 @@ struct RunDetail:View {
                 line("全局导读",m.guideReady==true ? "已对齐":"待完成")
                 line(run.restored ? "本版正文":"本次正文",(m.savedPage.map{"最近对齐第 \($0) 页 · "} ?? "")+"\(m.textSaved ?? 0) / \(m.textTotal ?? 0) 段")
                 line("图表与公式","\(m.visualSaved ?? 0) / \(m.visualTotal ?? 0) 项")
+                if let usage=run.usage {
+                    if let detail=run.usageDetail {
+                        DisclosureGroup(usage) {
+                            Text(detail).frame(maxWidth:.infinity,alignment:.leading).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                        }.font(.caption).monospacedDigit().foregroundStyle(muted)
+                    } else {Text(usage).font(.caption).foregroundStyle(muted)}
+                }
                 if run.ended==nil {
                     Divider()
                     line("阅读 Agent",state(m.readState,true)+" · \(m.readChars ?? 0) 字")

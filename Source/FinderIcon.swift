@@ -46,7 +46,7 @@ enum FinderIcon {
     // Update the Dock immediately. Wait briefly before changing Finder
     // metadata so previewing many colors doesn't write one icon per click.
     static func schedule(_ palette:Palette) {
-        guard Bundle.main.bundleIdentifier=="app.paperalong.reader" else{return}
+        guard ["app.paperalong.reader","app.paperalong.reader.preview11"].contains(Bundle.main.bundleIdentifier ?? "") else{return}
         pending?.cancel()
         latest=palette
         let task=DispatchWorkItem {flush()}

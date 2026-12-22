@@ -52,6 +52,38 @@ def algorithms(rows,rules,dual):
         end=max(last,floor) if edges and floor-last<.018 else last
         yield header,match[1],(left-.006,start-.003,right+.006,end+.003),[r['id'] for r in members]
 
+def image_under_title(header,caps,pics,column,left,right):
+    """A table title can be followed by a raster chart or a grid of panels."""
+    a,y,c,z=header['rect']
+    candidates=sorted((r for r in pics if r[1]>=z-.006 and r[3]-r[1]>.033 and r[2]-r[0]>.085
+                       and min(right,r[2])-max(left,r[0])>.06),key=lambda r:r[1])
+    if not candidates or candidates[0][1]-z>.063:return
+    top=candidates[0][1]
+    # A wrapped heading is allowed, but not separate body text or table rows.
+    between=[l for l in column if z-.001<=l[1]<top-.002]
+    if len(between)>2 or any(len(l[4])>28 or CAP.match(l[4]) for l in between):return
+    panels=[];bottom=top
+    for box in candidates:
+        x,t,w,h=box
+        if t-bottom>.031 or h-y>.72:break
+        if panels and any(bottom<=l[1]<t-.001 and len(l[4])>18 for l in column):break
+        if any(r is not header and z-.002<=r['rect'][1]<h and
+               r['rect'][0]<w and x<r['rect'][2] for r,_,_ in caps):break
+        panels.append(box);bottom=max(bottom,h)
+    if not panels:return
+    lo=min(r[0] for r in panels);hi=max(r[2] for r in panels)
+    if hi-lo<.16 or bottom-top<.048 or hi<=a or lo>=c:return
+    # A nearby explicit caption *below* the image owns it.
+    if any(kind=='figure' and bottom-.005<=r['rect'][1]<bottom+.036 and
+           r['rect'][0]<hi and lo<r['rect'][2] for r,kind,_ in caps):return
+    return min(a,lo)-.008,y-.003,max(c,hi)+.008,bottom+.004
+
+def stale_crop(item,old):
+    if not item.get('raster') or not old:return False
+    left,top,right,bottom=item['rect'];a,y,c,z=old['rect']
+    area=max(0,min(right,c)-max(left,a))*max(0,min(bottom,z)-max(top,y))
+    return area<.80*(right-left)*(bottom-top)
+
 def detect(doc,blocks,fitz):
     pages=defaultdict(list)
     for row in blocks:pages[row['page']].append(row)
@@ -117,6 +149,12 @@ def detect(doc,blocks,fitz):
                 if oa>=right or oc<=left:continue
                 if oz<=y:above=max(above,oz)
                 if oy>=z:below=min(below,oy)
+            if kind=='table':
+                raster=image_under_title(r,caps,pics,column,left,right)
+                if raster:
+                    add(r,kind,num,raster)
+                    boxes[-1]['raster']=True
+                    continue
             if kind=='table' and not up:
                 starts=[iy for ia,iy,ic,iz in pics if z+.03<iy<below and left<(ia+ic)/2<right and iz-iy>.022]
                 if starts:below=min(starts)-.003

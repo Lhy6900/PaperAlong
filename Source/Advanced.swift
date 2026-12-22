@@ -38,6 +38,7 @@ struct AdvancedOptions:View {
     @State private var failure=""
     @State private var status=""
     @ObservedObject private var agent=ReadingAgent.shared
+    @AppStorage("reader.recover") private var recover=false
     enum Panel {case model,prompts,history}
     @State private var expanded:Panel?
     @State private var contentHeight:CGFloat=260
@@ -125,7 +126,7 @@ struct AdvancedOptions:View {
             promptField(id)
             FixedInstructions(key:id,rules:fixed,compact:false).id(id)
             HStack(spacing:6) {
-                Text(key=="classify" ? "用于复制分类任务。":"保存后应用于所有论文。")
+                Text(key=="classify" ? "用于 AI 整理论文和复制分类任务。":"保存后应用于所有论文。")
                     .font(.callout).foregroundStyle(muted)
                 Spacer()
                 Button("恢复默认"){confirmReset=true}.disabled(!custom)
@@ -263,6 +264,17 @@ struct AdvancedOptions:View {
             rangeEditor
             block(.model,"模型","",modelValue){AgentSettings(agent:agent,embedded:true)}
             block(.prompts,"提示词","text.alignleft",promptsValue){prompts}
+            VStack(alignment:.leading,spacing:5){
+                Toggle("启用拾遗 Agent",isOn:$recover).toggleStyle(.switch).controlSize(.small)
+                    .font(.system(size:13,weight:.medium)).tint(accent)
+                Text("伴读结束后，结合上下文补讲漏段。遇到重复或过渡段，会简要说明为什么可以略读。仅在需要补讲时额外消耗 Token。")
+                    .font(.caption).foregroundStyle(muted).fixedSize(horizontal:false,vertical:true)
+                if let reasons=s.edition?.pendingReasons,
+                   let key=plan.missing.first(where:{reasons[$0] != nil}),let reason=reasons[key] {
+                    Text("待补读 · "+(s.byID[key].map{"第 \($0.page) 页 · "} ?? "")+reason)
+                        .font(.caption).foregroundStyle(detailInk).lineLimit(2).help(reason)
+                }
+            }.padding(.horizontal,10).padding(.vertical,5)
             if !s.editions.isEmpty {
                 let index=s.editions.firstIndex(where:{$0.id==s.active}) ?? 0
                 block(.history,"版本与进度","clock.arrow.circlepath","v\(index+1)  ·  共 \(s.editions.count) 版"){

@@ -52,7 +52,8 @@ assert set(i['title'] for i in call('list'))==set(i['title'] for i in saved)
 ping=call('test-agent','--runner',runner)
 assert ping['answer']=='OK' and ping['message']=='Hello → OK'
 ping=call('test-agent','--runner',str(here/'codex'),'--reader-model','fixture','--effort','high')
-assert ping['model']=='fixture' and ping['message']=='Hello → OK'
+assert ping['usage']=='共消耗 16 Token',ping
+assert ping['model']=='fixture'  and ping['message']=='Hello → OK'
 assert '不符' in call('test-agent','--runner','/bin/cat',ok=False)
 assert '没有返回正文' in call('test-agent','--runner','/usr/bin/true',ok=False)
 agy=root/'agy'
@@ -92,3 +93,21 @@ assert result['count']>0
 parts=[r for r in call('insights',a)['records'] if r.get('edition')==result['version']]
 assert [r['target'] for r in parts]==['guide']+[v['id'] for v in visuals if v['page']==1]
 print('Pass: streamed guide then paragraphs and visuals, scoped to page 1, no duplicate images')
+
+assert '阅读 · ' in result['usageDetail'] and '对齐 · ' in result['usageDetail'],result
+import re
+details=[int(x) for x in re.findall(r'· ([0-9]+) Token',result['usageDetail'])]
+assert sum(details)>=64 and result['usage']==f'共消耗 {sum(details)} Token',result
+for streaming in (True,True,False):
+    question=json.dumps(dict(anchor='@paper',question='讲一讲这篇论文',progress=streaming,dialog='synthetic'))
+    p=subprocess.run([cli,'ask',a,'--runner',str(here/'codex')],input=question,capture_output=True,text=True,env=env,timeout=30)
+    assert p.returncode==0 and 'should-not-appear' not in p.stdout,(p.stdout,p.stderr)
+    events=[json.loads(line) for line in p.stdout.splitlines()]
+    final=events[-1]
+    assert final['usage']=='共消耗 16 Token',final
+    if streaming:
+        content=lambda channel:''.join(e['delta'] for e in events if e.get('channel')==channel)
+        assert content('commentary')=='核对原文。'
+        assert content('answer')==final['answer']=='这是一条完整的追问回复。'
+    else:assert len(events)==1
+print('Pass: public messages, single complete answer, resumed usage, role subtotals and duplicate snapshots')

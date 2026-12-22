@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-private let banduRelease = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+private let banduRelease = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1"
 
 // These three scenes use the same local example. Trying the tutorial never
 // needs an imported paper, a configured model or a new conversation.

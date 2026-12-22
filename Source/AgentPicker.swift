@@ -261,6 +261,7 @@ struct AgentSettings:View {
                 Spacer()
                 Button(agent.test != nil ? "停止测试":"测试连接"){agent.runTest()}.buttonStyle(PrimaryAction()).disabled(!agent.ready && agent.test==nil)
             }
+            if let usage=agent.result?.usage {Text(usage).font(.caption).foregroundStyle(muted)}
             if !agent.path.isEmpty && !agent.installed {Text("未找到该程序，请重新选择。").foregroundStyle(.orange)}
             if !agent.issue.isEmpty{Text(agent.issue).foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)}
             Text(agent.isAgy ? "Antigravity 用于文字导读、伴读和追问。图片请选 Codex。":"伴读与追问共用设置，思考强度按模型保存。").font(.caption).foregroundStyle(muted).fixedSize(horizontal:false,vertical:true)

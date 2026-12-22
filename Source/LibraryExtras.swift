@@ -30,11 +30,18 @@ struct RenamePaper:View {
     init(s:Store,book:Book){
         self.s=s;self.book=book;_name=State(initialValue:book.title)
     }
+    private var value:String {name.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")}
+    private func save(){
+        guard !value.isEmpty,value != book.title,s.busy.isEmpty else{return}
+        s.run(["rename",book.id,"--",value],status:"正在保存名称…"){_ in
+            s.refresh()
+            dismiss()
+        }
+    }
     var body:some View {
-        let value=name.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")
         VStack(alignment:.leading,spacing:14){
             Label("重命名论文",systemImage:"pencil").font(.headline).foregroundStyle(accent)
-            TextField("论文名称",text:$name,axis:.vertical).lineLimit(1...4)
+            TextField("论文名称",text:$name).onSubmit{save()}
                 .textFieldStyle(.roundedBorder).focused($focused)
             Text("仅更改论文库中的名称，原 PDF 文件和伴读记录保持不变。").foregroundStyle(muted).font(.callout)
             HStack {
@@ -43,12 +50,7 @@ struct RenamePaper:View {
                 }
                 Spacer()
                 Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
-                Button("保存"){
-                    s.run(["rename",book.id,"--",value],status:"正在保存名称…"){_ in
-                        s.refresh()
-                        dismiss()
-                    }
-                }.keyboardShortcut(.defaultAction).buttonStyle(PrimaryAction())
+                Button("保存"){save()}.keyboardShortcut(.defaultAction).buttonStyle(PrimaryAction())
                     .disabled(value.isEmpty || value==book.title)
             }
         }.padding(22).frame(width:450).background(paper).foregroundStyle(ink)
@@ -199,6 +201,12 @@ struct PaperComment:View {
     }
 }
 
+enum PaperInput {
+    static let extensions=["pdf","doc","docx"]
+    static let types=extensions.compactMap{UTType(filenameExtension:$0)}
+    static func accepts(_ url:URL)->Bool {extensions.contains(url.pathExtension.lowercased())}
+}
+
 // Providers can revoke a temporary attachment as soon as their callback returns.
 final class DropStaging {
     let folder:URL
@@ -209,22 +217,22 @@ final class DropStaging {
     }
     deinit {try? FileManager.default.removeItem(at:folder)}
     func contains(_ url:URL)->Bool {url.resolvingSymlinksInPath().path.hasPrefix(folder.path+"/")}
-    func destination(_ name:String?)throws->URL {
+    func destination(_ name:String?,ext:String)throws->URL {
         let dir=folder.appendingPathComponent(UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
         let raw=((name ?? "") as NSString).lastPathComponent
         let base=String((raw as NSString).deletingPathExtension.prefix(60)).trimmingCharacters(in:CharacterSet(charactersIn:". "))
-        return dir.appendingPathComponent(base.isEmpty ? "附件":base).appendingPathExtension("pdf")
+        return dir.appendingPathComponent(base.isEmpty ? "附件":base).appendingPathExtension(ext)
     }
     func load(_ provider:NSItemProvider,reply:@escaping (URL?)->Void){
         func attachment(){
-            let pdf=UTType.pdf.identifier
-            guard provider.hasItemConformingToTypeIdentifier(pdf) else{reply(nil);return}
-            provider.loadFileRepresentation(forTypeIdentifier:pdf){url,_ in
+            guard let type=PaperInput.types.first(where:{provider.hasItemConformingToTypeIdentifier($0.identifier)}),
+                  let ext=type.preferredFilenameExtension else{reply(nil);return}
+            provider.loadFileRepresentation(forTypeIdentifier:type.identifier){url,_ in
                 do {
-                    let file=try self.destination(provider.suggestedName ?? url?.lastPathComponent)
+                    let file=try self.destination(provider.suggestedName ?? url?.lastPathComponent,ext:ext)
                     if let url,let _=try? FileManager.default.copyItem(at:url,to:file){reply(file);return}
-                    provider.loadDataRepresentation(forTypeIdentifier:pdf){data,_ in
+                    provider.loadDataRepresentation(forTypeIdentifier:type.identifier){data,_ in
                         guard let data,!data.isEmpty,(try? data.write(to:file,options:.atomic)) != nil else{reply(nil);return}
                         reply(file)
                     }
@@ -243,7 +251,7 @@ final class DropStaging {
 struct LibraryDrop:DropDelegate {
     let s:Store
     @Binding var hovering:Bool
-    static let types=[UTType.fileURL.identifier,UTType.pdf.identifier]+NSFilePromiseReceiver.readableDraggedTypes
+    static let types=[UTType.fileURL.identifier]+PaperInput.types.map{$0.identifier}+NSFilePromiseReceiver.readableDraggedTypes
     func validateDrop(info:DropInfo)->Bool {info.hasItemsConforming(to:Self.types)}
     func dropEntered(info:DropInfo){hovering=true}
     func dropExited(info:DropInfo){hovering=false}
@@ -258,16 +266,16 @@ struct LibraryDrop:DropDelegate {
             for item in promises {
                 item.receivePromisedFiles(atDestination:stage.folder,options:[:],operationQueue:.main){url,error in
                     if let error {s.error=error.localizedDescription;return}
-                    guard stage.contains(url),url.pathExtension.lowercased()=="pdf",
+                    guard stage.contains(url),PaperInput.accepts(url),
                           (try? url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile)==true else {
-                        s.error="请拖入 PDF 附件。";return
+                        s.error="请拖入 PDF 或 Word 附件。";return
                     }
                     s.acceptDrop([url],staging:stage)
                 }
             }
             return true
         }
-        let providers=info.itemProviders(for:[UTType.fileURL,UTType.pdf])
+        let providers=info.itemProviders(for:[UTType.fileURL]+PaperInput.types)
         guard !providers.isEmpty else{return false}
         s.acceptProviders(providers,staging:stage)
         return true
@@ -299,14 +307,14 @@ extension Store {
             let path=file.standardizedFileURL.path
             var directory:ObjCBool=false
             guard FileManager.default.fileExists(atPath:path,isDirectory:&directory),
-                directory.boolValue || file.pathExtension.lowercased()=="pdf",
+                directory.boolValue || PaperInput.accepts(file),
                 seen.insert(path).inserted else{return nil}
             return path
         }
     }
     func acceptDrop(_ urls:[URL],staging:DropStaging?=nil){
         let paths=Self.droppedPaths(urls)
-        guard !paths.isEmpty else {error="请拖入本地 PDF 或包含 PDF 的文件夹。";return}
+        guard !paths.isEmpty else {error="请拖入本地 PDF、Word 文档或文件夹。";return}
         pendingDrops.append((paths,staging))
         importNextDrop()
     }

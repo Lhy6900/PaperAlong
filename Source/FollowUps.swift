@@ -64,11 +64,22 @@ final class ConversationIndex:ObservableObject {
     }
     func saved(_ thread:Conversation,in book:Book) {
         var next=current(book).filter{$0.id != thread.id}
-        if !thread.turns.isEmpty {next.insert(thread,at:0)}
+        if !thread.turns.isEmpty {
+            // Reading a reply changes its badge, never its position in history.
+            let position=next.firstIndex{$0.updated<thread.updated} ?? next.endIndex
+            next.insert(thread,at:position)
+        }
         publish(next,stamp:changed(book.chatURL))
     }
     func removed(_ id:String,in book:Book) {
         publish(current(book).filter{$0.id != id},stamp:changed(book.chatURL))
+    }
+}
+
+struct UnreadReplyDot:View {
+    var body:some View {
+        Circle().fill(accent).frame(width:7,height:7).padding(2)
+            .accessibilityElement(children:.ignore).accessibilityLabel("有未读回复").help("有未读回复")
     }
 }
 
@@ -242,10 +253,12 @@ private struct FollowUpCard:View {
                 Text(version).padding(.horizontal,6).padding(.vertical,2).background(selectedTint,in:Capsule()).help(thread.versionLabel)
                 Text("\(thread.turns.count) 轮")
                 Spacer()
+                if thread.hasUnread {UnreadReplyDot()}
                 Text(date)
             }.font(.system(size:12)).foregroundStyle(muted)
             Button {
-                s.openChat(book,thread,at:turn.id)
+                let unread=term.isEmpty ? thread.turns.first{$0.unread==true}:nil
+                s.openChat(book,thread,at:unread?.id ?? turn.id)
             }label:{
                 VStack(alignment:.leading,spacing:7){
                     Text(preview(turn.q)).font(.system(size:15,weight:.semibold)).lineLimit(2).lineSpacing(3)
@@ -253,6 +266,7 @@ private struct FollowUpCard:View {
                         Text(preview(turn.a)).font(.system(size:13)).foregroundStyle(muted).lineLimit(2).lineSpacing(3)
                     }
                     HStack{
+                        if turn.incomplete==true {Text("回答未完成").foregroundStyle(accent)}
                         Text(turn.model.isEmpty ? turn.agent:turn.model).lineLimit(1).truncationMode(.middle).foregroundStyle(muted)
                         Spacer()
                         Text("继续追问").foregroundStyle(accent)

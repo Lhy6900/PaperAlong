@@ -8,6 +8,8 @@ class App: NSObject,NSApplicationDelegate,NSWindowDelegate {
     var pending=[String]()
     var about:NSWindow?
     private let themes=ThemeWindow()
+    @MainActor private lazy var updates=UpdateCenter()
+    @MainActor @objc func checkUpdates(){updates.show(state)}
     @objc func showAbout(){
         if about==nil {
             let page=NSHostingController(rootView:AboutBandu())
@@ -32,6 +34,7 @@ class App: NSObject,NSApplicationDelegate,NSWindowDelegate {
         }
         let app=menu("伴读")
         item(app,"关于伴读",#selector(showAbout),"",self)
+        item(app,"检查更新…",#selector(checkUpdates),"",self)
         app.addItem(.separator())
         themes.addItem(to:app)
         item(app,"高级选项…",#selector(options),",",self)
@@ -40,7 +43,7 @@ class App: NSObject,NSApplicationDelegate,NSWindowDelegate {
         item(app,"退出伴读",#selector(NSApplication.terminate(_:)),"q",NSApp)
         let file=menu("文件")
         item(file,"论文库",#selector(library),"l",self)
-        item(file,"导入 PDF 或文件夹…",#selector(choose),"o",self)
+        item(file,"导入 PDF、Word 或文件夹…",#selector(choose),"o",self)
         item(file,"同步主文件夹",#selector(scan),"r",self)
         item(file,"在访达中显示原文",#selector(reveal),"",self)
         file.addItem(.separator())
@@ -79,11 +82,12 @@ class App: NSObject,NSApplicationDelegate,NSWindowDelegate {
         window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
         DispatchQueue.main.async{
             self.state.start()
+            UpdateCenter.acknowledge(self.state)
             if !self.pending.isEmpty {self.state.acceptDrop(self.pending.map{URL(fileURLWithPath:$0)});self.pending=[]}
         }
     }
     func application(_ application:NSApplication,open urls:[URL]){
-        let paths=urls.filter{$0.isFileURL && $0.pathExtension.lowercased()=="pdf"}.map{$0.path}
+        let paths=urls.filter{$0.isFileURL && ["pdf","doc","docx"].contains($0.pathExtension.lowercased())}.map{$0.path}
         if paths.isEmpty{return}
         if window==nil {pending+=paths}else{state.acceptDrop(urls)}
     }
@@ -108,6 +112,12 @@ class App: NSObject,NSApplicationDelegate,NSWindowDelegate {
     @objc func prev(){state.move(-1)}
     @objc func next(){state.move(1)}
 }
+if Bundle.main.bundleIdentifier=="app.paperalong.reader.preview11" {
+    let previewHome=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/PaperAlong-Preview-1.1")
+    setenv("BANDU_HOME",previewHome.path,0)
+}
+if CommandLine.arguments.dropFirst().first=="--commit-update" {ReleasePackage.install(CommandLine.arguments)}
+if CommandLine.arguments.dropFirst().first=="--word-pdf" { WordConversion.run() }
 if CommandLine.arguments.dropFirst().first=="--version" {
     let info=Bundle.main.infoDictionary ?? [:]
     print(Brand.title,info["CFBundleShortVersionString"] ?? "",info["CFBundleVersion"] ?? "")

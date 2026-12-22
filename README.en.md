@@ -5,7 +5,7 @@
 <h1 align="center">PaperAlong · 伴读</h1>
 
 <p align="center">
-  <strong><a href="https://github.com/Zian-0427/PaperAlong/releases/download/v1.0/PaperAlong-1.0.dmg">Download for macOS · 1.0</a></strong> ·
+  <strong><a href="https://github.com/Zian-0427/PaperAlong/releases/download/v1.1/PaperAlong-1.1.dmg">Download for macOS · 1.1</a></strong> ·
   <a href="docs/assets/PaperAlong-1.0.mp4?raw=true">▶ Watch the film · 1:10</a> ·
   <a href="docs/first-paper.md">Guide (中文)</a> ·
   <a href="README.md">简体中文</a>
@@ -47,11 +47,14 @@ That’s why I built **PaperAlong**. The PDF is on the left and AI explanations 
 1. **Start with an overview.** Read about the problem, approach, and evidence while PaperAlong prepares the rest of the commentary.
 2. **Read side by side.** Each explanation in Chinese points to a passage in the original PDF. Click a page number to see the source, or select a paragraph to find its explanation.
 3. **Follow the evidence.** Browse figures, tables, numbered equations, and algorithms in paper order. Each algorithm stays together as a single block.
-4. **Ask in context.** Select a passage and press `⌘J`. PaperAlong includes the surrounding context and saves the conversation with the paper.
+4. **Ask in context.** Select a passage and press `⌘J`. PaperAlong includes the surrounding context and saves the conversation with the paper. Use the left-hand timeline to revisit a question.
+5. **Organize your library.** Import PDFs, Word files, or arXiv links. Preview AI suggestions for topics and file locations before moving anything.
 
 ## Installation
 
-[Download PaperAlong 1.0](https://github.com/Zian-0427/PaperAlong/releases/download/v1.0/PaperAlong-1.0.dmg), open the DMG, and drag 伴读 into Applications. The app runs on Apple silicon and Intel Macs with macOS 14 or later. Python and the PDF engine are included.
+[Download PaperAlong 1.1](https://github.com/Zian-0427/PaperAlong/releases/download/v1.1/PaperAlong-1.1.dmg), open the DMG, and drag 伴读 into Applications. The app runs on Apple silicon and Intel Macs with macOS 14 or later. Python and the PDF engine are included.
+
+**Upgrading from 1.0?** Quit PaperAlong and replace 伴读 in Applications. Your papers, explanations, and conversations stay in place. For future updates, choose 伴读 → 检查更新… [What’s new in 1.1](docs/releases/v1.1.md)
 
 The app is ad-hoc signed. It has no Developer ID distribution signature or Apple notarization, so macOS may block it. [SHA-256 checksum](downloads/SHA256SUMS.txt) · [Apple security guidance](https://support.apple.com/en-us/102445)
 

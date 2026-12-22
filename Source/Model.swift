@@ -52,7 +52,12 @@ struct UnitNote: Decodable,Identifiable {
     var text:String {[claim,detail].filter{!$0.isEmpty}.joined(separator:"\n")}
 }
 struct Chapter: Decodable {let title:String;let level,page:Int}
-struct Catalog: Decodable {let blocks:[Block];let toc:[Chapter];var layout:Int?;var legacyBlocks:[Block]?;var legacyVersions:[String]?}
+struct Catalog: Decodable {
+    let blocks:[Block];let toc:[Chapter];var layout:Int?
+    var legacyBlocks:[Block]?;var legacyVersions:[String]?
+    var priorBlocks:[Block]?;var priorVersions:[String]?
+    var mergedAnchors:[String:String]?
+}
 struct Scan:Decodable {
     struct Issue:Decodable {let path,error:String}
     let ids:[String];let files,added,duplicates:Int;let errors:[Issue]
@@ -155,8 +160,9 @@ final class Store:ObservableObject {
         return unit.ids.contains{algorithmByBlock[$0]?.id != item.id}
     }
     private func rebuildParagraphs(){
+        let table=notes
         annotatedRows=index.blocks.filter{block in
-            guard let unit=notes[block.id],unit.id==block.id else{return false}
+            guard let unit=table[block.id],unit.id==block.id else{return false}
             return isParagraph(unit)
         }
         paragraphIndex=Dictionary(uniqueKeysWithValues:annotatedRows.enumerated().map{($0.element.id,$0.offset+1)})
@@ -181,11 +187,32 @@ final class Store:ObservableObject {
     }
     @Published var selected="" {didSet {if oldValue != selected {updateSelectionRows()}}}
     @Published var showExcerpt=false
-    @Published var library=false {didSet {if library {checkLibrary(force:true)}}}
+    @Published var library=false {didSet {if library {cancelOpen();checkLibrary(force:true)}}}
+    private var openSerial=0
+    private var openJob:Job?
+    private var openID:String?
+    private let indexQueue:OperationQueue = {
+        let q=OperationQueue();q.maxConcurrentOperationCount=1;q.qualityOfService = .userInitiated
+        return q
+    }()
+    func cancelOpen(){
+        openSerial+=1;openJob?.stop();openJob=nil;openID=nil
+        indexQueue.cancelAllOperations()
+    }
+    private var refreshPending=false
+    func scheduleRefresh(){
+        guard !refreshPending else{return}
+        refreshPending=true
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.2){[weak self] in
+            self?.refreshPending=false;self?.refresh()
+        }
+    }
     @Published var tour:TourStep?
     @Published var folderPath=""
     @Published var proposal:OrganizationPlan?
     var pendingDrops=[([String],DropStaging?)]()
+    @Published var libraryJob:Job?
+    @Published var libraryCancelling=false
     @Published var busy="" {
         didSet {
             if busy.isEmpty && !pendingDrops.isEmpty {
@@ -220,6 +247,24 @@ final class Store:ObservableObject {
         else if let b=books.first(where:{$0.id==prefs.string(forKey:"last")}) ?? books.first {openBook(b)} else {library=true}
         Timer.scheduledTimer(withTimeInterval:1.1,repeats:true){[weak self] _ in self?.refresh()}
     }
+    private var historyRead:UUID?
+    private func refreshNotes(_ b:Book){
+        let stamp=changed(b.historyURL)
+        guard historyRead==nil,noteDate != changed(b.noteURL) || unitDate != changed(b.unitURL) || historyDate != stamp else{return}
+        let request=UUID()
+        historyRead=request
+        DispatchQueue.global(qos:.userInitiated).async {
+            let h:History?=decode(b.historyURL)
+            DispatchQueue.main.async {[weak self] in
+                guard let self,self.historyRead==request else{return}
+                self.historyRead=nil
+                guard self.book?.id==b.id else{return}
+                guard changed(b.historyURL)==stamp else{self.scheduleRefresh();return}
+                self.loadNotes(b,prepared:(stamp,h))
+                self.pdf.highlight(self.selection)
+            }
+        }
+    }
     func refresh(){
         if libDate != changed(libPath),var all:[Book]=decode(libPath) {
             // Some libraries lack import dates. Prefer the first local index.
@@ -238,16 +283,18 @@ final class Store:ObservableObject {
         }
         checkLibrary()
         if let b=book {refreshInsights(b);discussions.refresh(b)}
-        if let b=book, noteDate != changed(b.noteURL) || unitDate != changed(b.unitURL) || historyDate != changed(b.historyURL) {loadNotes(b);pdf.highlight(selection)}
+        if let b=book {refreshNotes(b)}
     }
-    func loadNotes(_ b:Book) {
+    func loadNotes(_ b:Book,prepared:(Date?,History?)?=nil) {
+        historyRead=nil
         let oldVersion=active,oldFocus=focusID
         let stamp=changed(b.noteURL)
         let uStamp=changed(b.unitURL)
-        historyDate=changed(b.historyURL)
+        historyDate=prepared == nil ? changed(b.historyURL):prepared?.0
         var table=[String:UnitNote]()
         var units=[UnitNote]()
-        if let h:History=decode(b.historyURL),let v=h.versions.first(where:{$0.id==h.active}){
+        let history:History?=prepared == nil ? decode(b.historyURL):prepared?.1
+        if let h=history,let v=h.versions.first(where:{$0.id==h.active}){
             editions=h.versions;active=h.active;units=v.units
         } else {
             let old:[String:String]=decode(b.noteURL) ?? [:]
@@ -259,18 +306,24 @@ final class Store:ObservableObject {
         }
         if active != oldVersion {pdf.clearPreview();insightVersion=[:]}
         if let data=catalog {
-            let useOld=data.legacyVersions?.contains(active)==true
-            let legacy=index.layout==3
-            if useOld != legacy {
-                if useOld,let old=data.legacyBlocks {index=Catalog(blocks:old,toc:data.toc,layout:3)}
-                else {index=data}
+            let old=data.legacyVersions?.contains(active)==true
+            let prior=data.priorVersions?.contains(active)==true
+            let layout=old ? 3:prior ? 4:data.layout
+            if index.layout != layout {
+                if let original=old ? data.legacyBlocks:prior ? data.priorBlocks:nil {
+                    index=Catalog(blocks:original,toc:data.toc,layout:layout,mergedAnchors:data.mergedAnchors)
+                } else {index=data}
                 byID=Dictionary(uniqueKeysWithValues:index.blocks.map{($0.id,$0)})
                 byPage=Dictionary(grouping:index.blocks.flatMap{$0.fragments},by:{$0.page})
                 sectionTitles=index.sectionLabels()
-                if byID[selected]==nil {selected=byPage[page]?.first?.id ?? ""}
+                if byID[selected]==nil {selected=data.mergedAnchors?[selected] ?? byPage[page]?.first?.id ?? ""}
+            }
+            if let aliases=data.mergedAnchors {
+                for (key,canonical) in aliases where byID[key]==nil {byID[key]=byID[canonical]}
             }
         }
-        for u in units where !u.ids.isEmpty && u.ids.allSatisfy({byID[$0] != nil}) {
+        let known=byID
+        for u in units where !u.ids.isEmpty && u.ids.allSatisfy({known[$0] != nil}) {
             for anchor in u.ids {table[anchor]=u}
         }
         if oldVersion.isEmpty && notes.isEmpty && !table.isEmpty && table[selected]==nil,
@@ -328,29 +381,43 @@ final class Store:ObservableObject {
             } catch {DispatchQueue.main.async{self.busy="";self.error=error.localizedDescription}}
         }
     }
+    func cancelLibraryJob() {
+        guard let libraryJob,!libraryCancelling else{return}
+        libraryCancelling=true
+        busy="正在取消…"
+        libraryJob.cancel()
+    }
     func scan(_ paths:[String]=[],staging:DropStaging?=nil) {
         guard busy.isEmpty else{return}
         var directory:ObjCBool=false
         if let path=paths.first {_=FileManager.default.fileExists(atPath:path,isDirectory:&directory)}
         let batch=paths.count>1 || directory.boolValue
         if batch {library=true}
-        if !paths.isEmpty {
-            busy="正在导入论文…"
-            var args=["add","--progress"]+paths
-            if let staging {
-                for path in paths where staging.contains(URL(fileURLWithPath:path)) {args+=["--attachment",path]}
-            }
-            Job().run(args,progress:{[weak self] in self?.busy=$0}){[weak self,staging] reply,err in
-                defer {withExtendedLifetime(staging){}}
-                guard let self else{return}
-                self.busy=""
-                guard let result=reply?.imported,err==nil else{self.error=err ?? "无法读取导入结果";return}
-                self.didImport(result,paths:paths,batch:batch)
-            }
-            return
+        busy=paths.isEmpty ? "正在同步论文库…":"正在导入论文…"
+        var args=paths.isEmpty ? ["sync","--progress"]:["add","--progress"]+paths
+        if let staging {
+            for path in paths where staging.contains(URL(fileURLWithPath:path)) {args+=["--attachment",path]}
         }
-        run(["sync"],status:"正在同步论文库…"){data in
-            guard let result=try? JSONDecoder().decode(Scan.self,from:data) else {self.error="无法读取导入结果";return}
+        let job=Job()
+        libraryJob=job
+        job.run(args,progress:{[weak self] status in
+            guard let self,!self.libraryCancelling else{return}
+            self.busy=status
+        }){[weak self,staging] reply,err in
+            defer {withExtendedLifetime(staging){}}
+            guard let self else{return}
+            let cancelled=self.libraryCancelling || reply?.cancelled==true
+            self.libraryJob=nil
+            self.libraryCancelling=false
+            self.busy=""
+            if cancelled {
+                self.refresh()
+                let count=reply?.imported?.added ?? 0
+                self.scanInfo=count==0 ? "已取消导入":"已取消导入，保留已加入的 \(count) 篇论文"
+                self.toast(self.scanInfo)
+                return
+            }
+            guard let result=reply?.imported,err==nil else{self.error=err ?? "无法读取导入结果";return}
             self.didImport(result,paths:paths,batch:batch)
         }
     }
@@ -366,17 +433,23 @@ final class Store:ObservableObject {
     }
     func choose(pdfOnly:Bool=false) {
         let panel=NSOpenPanel()
-        panel.allowedContentTypes=[.pdf];panel.canChooseDirectories = !pdfOnly;panel.allowsMultipleSelection=true;panel.prompt="导入"
-        if !pdfOnly {panel.message="选择 PDF 或文件夹。包含子文件夹，自动跳过重复论文。"}
+        panel.allowedContentTypes=PaperInput.types;panel.canChooseDirectories = !pdfOnly;panel.allowsMultipleSelection=true;panel.prompt="导入"
+        if !pdfOnly {panel.message="选择 PDF、Word 文档或文件夹。Word 将转为 PDF，原件保持不变。"}
         if panel.runModal() == .OK {scan(panel.urls.map{$0.path})}
     }
     func openBook(_ b:Book) {
         guard busy.isEmpty else {return}
-        guard FileManager.default.fileExists(atPath:b.path) else {error="未找到原文件，请在论文库重新同步。";return}
+        guard openID != b.id else{return}
+        cancelOpen()
         library=false;picker=false;readingSettingsFor=nil
+        if book?.id==b.id,book?.path==b.path,pdf.document != nil {refresh();return}
+        let serial=openSerial
+        openID=b.id
         let path=b.dir.appendingPathComponent("index.json")
-        let ready={ (data:Catalog?) in
-            guard let data,let doc=PDFDocument(url:b.url),!doc.isLocked,doc.pageCount>0 else {self.error="无法载入这份 PDF 或段落索引";return}
+        let ready={ (data:Catalog,document:PDFDocument?,history:(Date?,History?)) in
+            guard serial==self.openSerial else{return}
+            self.openID=nil
+            guard let doc=document,!doc.isLocked,doc.pageCount>0 else {self.error="无法载入这份 PDF 或段落索引";return}
             self.pdf.switching=true
             if self.book?.id != b.id {
                 self.discussions=self.chats.values.first(where:{$0.book.id==b.id})?.history ?? ConversationIndex()
@@ -386,7 +459,7 @@ final class Store:ObservableObject {
             self.byID=Dictionary(uniqueKeysWithValues:data.blocks.map{($0.id,$0)})
             self.byPage=Dictionary(grouping:data.blocks.flatMap{$0.fragments},by:{$0.page})
             self.sectionTitles=data.sectionLabels()
-            self.loadNotes(b)
+            self.loadNotes(b,prepared:history)
             let saved=prefs.integer(forKey:"page."+b.id)
             let n=saved>0 ? min(saved,doc.pageCount):1
             let key=prefs.string(forKey:"select."+b.id)
@@ -409,16 +482,50 @@ final class Store:ObservableObject {
                 }
             }
             prefs.set(b.id,forKey:"last")
+            let initialJump=self.jumpCount
             DispatchQueue.main.asyncAfter(deadline:.now()+0.12) {
-                guard self.book?.id==b.id else{return}
+                guard self.pdf.document===doc else{return}
                 self.pdf.switching=false
+                guard self.jumpCount==initialJump,self.page==n,self.selected==(target?.id ?? "") else{return}
                 self.go(n,selectFirst:false)
                 if let t=target, t.id==key {self.pdf.reveal(t)}
                 self.pdf.highlight(target)
             }
         }
-        if let cached:Catalog=decode(path),cached.layout==4 {ready(cached)}
-        else {run(["prepare",b.id],status:"正在定位原文段落…"){_ in ready(decode(path))}}
+        // Only the last requested paper may replace the current PDF. Keep file
+        // I/O, index migration and decoding of all saved editions off the main queue.
+        func lookup(_ prepared:Bool){
+            indexQueue.addOperation {
+                guard FileManager.default.fileExists(atPath:b.path) else{
+                    DispatchQueue.main.async {
+                        guard serial==self.openSerial else{return}
+                        self.openID=nil;self.error="未找到原文件，请在论文库重新同步。"
+                    }
+                    return
+                }
+                if let cached:Catalog=decode(path),cached.layout==5 {
+                    let stamp=changed(b.historyURL)
+                    let history:History?=decode(b.historyURL)
+                    let document=PDFDocument(url:b.url)
+                    DispatchQueue.main.async {ready(cached,document,(stamp,history))}
+                    return
+                }
+                DispatchQueue.main.async {
+                    guard serial==self.openSerial else{return}
+                    guard !prepared else{self.openID=nil;self.error="段落索引未能载入，请重新同步。";return}
+                    let job=Job()
+                    self.openJob=job
+                    self.toast("正在定位原文段落…")
+                    job.run(["prepare",b.id]){_,err in
+                        guard serial==self.openSerial else{return}
+                        self.openJob=nil
+                        if let err {self.openID=nil;self.error=err;return}
+                        lookup(true)
+                    }
+                }
+            }
+        }
+        lookup(false)
     }
     func setPage(_ value:Int) {
         guard page != value else{return}
@@ -440,10 +547,12 @@ final class Store:ObservableObject {
         if !keepPanel,excerpt,let item=algorithmByBlock[t.id] {showVisual(item,reveal:reveal);return}
         if !keepPanel && (insightOpen || cropping) {closeInsight()}
         pdf.clearPreview()
-        showExcerpt=excerpt
-        selected=t.id
+        if showExcerpt != excerpt {showExcerpt=excerpt}
+        if selected != t.id {
+            selected=t.id
+            if let b=book {prefs.set(t.id,forKey:"select."+b.id);prefs.set(t.page,forKey:"page."+b.id)}
+        }
         if scrollNotes {jumpCount+=1}
-        if let b=book {prefs.set(t.id,forKey:"select."+b.id);prefs.set(t.page,forKey:"page."+b.id)}
         if reveal {pdf.reveal(t)}
         pdf.highlight(t)
         if excerpt {pdf.acknowledge()}

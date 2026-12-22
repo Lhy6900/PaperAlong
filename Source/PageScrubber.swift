@@ -105,15 +105,18 @@ struct PageScrubber:View {
 
 // Keep the grab active outside the strip so the first and last pages are
 // easy to reach. A cancelled drag never commits the preview to PDFKit.
-private struct ScrubSurface:NSViewRepresentable {
+struct ScrubSurface:NSViewRepresentable {
+    var axis:Axis = .horizontal
     let preview:(CGFloat?)->Void
     let commit:(CGFloat)->Void
     func makeNSView(context:Context)->Track {Track()}
     func updateNSView(_ view:Track,context:Context) {
+        view.axis=axis
         view.preview=context.environment.isEnabled ? preview:nil
         view.commit=context.environment.isEnabled ? commit:nil
     }
     final class Track:NSView {
+        var axis:Axis = .horizontal
         var preview:((CGFloat?)->Void)?
         var commit:((CGFloat)->Void)?
         private var dragging=false
@@ -126,8 +129,10 @@ private struct ScrubSurface:NSViewRepresentable {
             addTrackingArea(area)
         }
         private func fraction(_ event:NSEvent)->CGFloat {
-            let x=convert(event.locationInWindow,from:nil).x
-            return min(1,max(0,(x-3)/max(1,bounds.width-6)))
+            let point=convert(event.locationInWindow,from:nil)
+            let distance=axis == .horizontal ? point.x-bounds.minX:bounds.maxY-point.y
+            let length=axis == .horizontal ? bounds.width:bounds.height
+            return min(1,max(0,(distance-3)/max(1,length-6)))
         }
         override func mouseEntered(with event:NSEvent){preview?(fraction(event))}
         override func mouseMoved(with event:NSEvent){preview?(fraction(event))}

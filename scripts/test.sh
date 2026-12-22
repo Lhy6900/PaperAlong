@@ -25,4 +25,13 @@ fi
 /usr/bin/python3 Tests/alignment.py
 /usr/bin/python3 Tests/check.py "$resources/bandu"
 /usr/bin/python3 Tests/listings.py "$resources/bandu"
+/usr/bin/python3 Tests/library11.py "$resources/bandu"
+if [[ -f "$resources/reading.py" ]]; then
+    /usr/bin/python3 Tests/reading11.py "$resources/reading.py"
+else
+    /usr/bin/python3 Tests/reading11.py "$resources/bandu"
+fi
+/usr/bin/python3 Tests/usage.py
+xcrun swiftc Source/ReleasePackage.swift Tests/Updates.swift -o "$sandbox/test-update"
+"$sandbox/test-update"
 codesign --verify --deep --strict "$app"

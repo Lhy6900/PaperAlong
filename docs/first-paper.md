@@ -8,9 +8,11 @@
 
 ## 安装伴读
 
-1. [下载 macOS 通用安装包](https://github.com/Zian-0427/PaperAlong/releases/download/v1.0/PaperAlong-1.0.dmg)。需要 macOS 14 或更新版本，支持 Apple 芯片和 Intel Mac。
+1. [下载 macOS 通用安装包](https://github.com/Zian-0427/PaperAlong/releases/download/v1.1/PaperAlong-1.1.dmg)。需要 macOS 14 或更新版本，支持 Apple 芯片和 Intel Mac。
 2. 双击打开磁盘映像，把「伴读」拖入右侧的「应用程序」文件夹。
 3. 弹出磁盘映像，在「应用程序」里打开伴读。安装包已包含 Python 和 PDF 组件。管理本地 PDF、阅读原文和查看保存的讲解都无需登录模型服务。
+
+**从 1.0 升级**　先退出伴读，再替换「应用程序」中的旧版。无需重新导入论文。以后在「伴读 → 检查更新…」里查看新版本。
 
 这个版本只有本地签名，尚未经过 Developer ID 分发签名和 Apple 公证。macOS 可能会拦截。请先核实下载来源，参考 [Apple 的安全说明](https://support.apple.com/zh-cn/102445)。也可选择[从源码构建](../CONTRIBUTING.md)。
 
@@ -20,7 +22,7 @@
 假如安装包保存在默认下载目录，可在终端运行下面的命令，将输出与[随版提供的 SHA-256](../downloads/SHA256SUMS.txt) 逐字比较。校验值用于检查文件完整性，无法代替开发者身份验证。
 
 ```sh
-shasum -a 256 "$HOME/Downloads/PaperAlong-1.0.dmg"
+shasum -a 256 "$HOME/Downloads/PaperAlong-1.1.dmg"
 ```
 
 </details>
@@ -28,6 +30,8 @@ shasum -a 256 "$HOME/Downloads/PaperAlong-1.0.dmg"
 ## 1. 导入一篇论文
 
 打开伴读，把 PDF 拖进窗口。也可以按 `⌘L` 打开论文库，在下方输入 `1706.03762`，按回车通过 arXiv 导入。打开论文后，左边可以像平常一样翻页，右边是伴读区。
+
+Word 文档（.doc 和 .docx）也可以直接拖进来。伴读会在本机转换为 PDF，保留原文件。复杂排版和图片位置可能有差异。导入过程中可以取消。
 
 ![刚打开论文时，右上角是一键伴读和设置按钮，原始 PDF 在左侧](assets/open.png)
 
@@ -66,6 +70,8 @@ shasum -a 256 "$HOME/Downloads/PaperAlong-1.0.dmg"
 > 这句话和上一段的结论是怎么接上的？
 >
 > 作者这里给出了什么证据？哪些条件还没验证？
+
+在追问窗口按回车发送，拖动左侧刻度可以跳回某一问。未读回复会在追问历史中标出。
 
 在「图表与公式」里按原文顺序查看图、表、编号公式和算法。看算法时，先对照整块伪代码，再问某一步为什么必要。需要核对图中细节时，可以用支持图片的 Agent 并勾选「附上原页图」。
 

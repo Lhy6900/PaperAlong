@@ -144,6 +144,7 @@ private struct NoteRow:View {
                 Text("这处原文未单独生成伴读，可点击正文段落或直接追问。").font(.callout).foregroundStyle(muted)
             } else {
                 Text(s.readingPlan.optionalNote != nil ? "这段文末声明可选读":"这段还没有伴读内容").font(.system(size:16,weight:.medium)).foregroundStyle(ink)
+                if let reason=s.edition?.pendingReasons?[block.id] {Text(reason).font(.callout).foregroundStyle(muted)}
                 Text("可在右上角查看补读范围。").font(.callout).foregroundStyle(muted)
             }
     }
@@ -247,7 +248,7 @@ struct Passages:View {
                     let key=s.focusID
                     guard !key.isEmpty else{return}
                     DispatchQueue.main.async{
-                        if s.focusID==key {targets.reveal(key,in:scroll,animated:old != new && !reduced)}
+                        if s.jumpCount==new && s.focusID==key {targets.reveal(key,in:scroll,animated:old != new && !reduced)}
                     }
                 }
             }

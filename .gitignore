@@ -18,6 +18,7 @@ __pycache__/
 .venv/
 .env
 .env.*
+*.key
 *.pem
 *.p8
 *.p12

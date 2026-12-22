@@ -31,6 +31,8 @@ struct Edition:Decodable,Identifiable {
     let effort:String?
     let created:Double
     let units:[UnitNote]
+    var pendingReasons:[String:String]?
+    var usage,usageDetail:String?
     let pendingIds:[String]?
     let pendingInsights:[String]?
     let insightIds:[String:String]?
@@ -63,6 +65,11 @@ extension Book {
 
 struct Reply:Decodable {
     var imported:Scan?
+    var organization:OrganizationPlan?
+    var organized:OrganizationResult?
+    var usageDetail:String?
+    var cancelled:Bool?
+    var channel,delta,usage,usageEvent:String?
     var mainText:BodyCut?
     var defaults:[String:String]?
     var prompts:[String:String]?
@@ -86,25 +93,64 @@ struct Reply:Decodable {
     var version:String?
 }
 final class Job {
-    let proc=Process()
-    var stopped=false
+    private(set) static var inFlight=0
+    private let proc=Process()
+    private let launch=DispatchQueue(label:"app.paperalong.launch",qos:.userInitiated)
+    private var stopped=false
+    // Serialize cancellation with Process.run without ever waiting for process startup on the UI thread.
+    private var launched=false
+    private var cancelled=false
+    func cancel(){
+        launch.async { [self] in
+            cancelled=true
+            if proc.isRunning {proc.terminate()}
+        }
+    }
     func stop(){
         stopped=true
-        if proc.isRunning {proc.terminate()}
+        cancel()
     }
-    func run(_ args:[String],_ body:Data?=nil,progress:@escaping(String)->Void={_ in},meter:@escaping(ReadingMeter)->Void={_ in},checkpoint:@escaping(String)->Void={_ in},finish:@escaping(Reply?,String?)->Void) {
+    func run(_ args:[String],_ body:Data?=nil,progress:@escaping(String)->Void={_ in},meter:@escaping(ReadingMeter)->Void={_ in},checkpoint:@escaping(String)->Void={_ in},stream:@escaping(String,String)->Void={_,_ in},usage:@escaping(String)->Void={_ in},details:@escaping(String)->Void={_ in},finish:@escaping(Reply?,String?)->Void) {
+        Job.inFlight+=1
         let out=Pipe(),input=Pipe()
         proc.executableURL=resources.appendingPathComponent("bandu")
         proc.arguments=args;proc.standardOutput=out;proc.standardError=out
         proc.standardInput=input;proc.currentDirectoryURL=home
-        do {try proc.run()}catch{finish(nil,error.localizedDescription);return}
+        launch.async { [self] in
+            do {try proc.run();launched=true}catch{
+                DispatchQueue.main.async {Job.inFlight-=1;if !self.stopped{finish(nil,error.localizedDescription)}}
+                return
+            }
+            if cancelled && proc.isRunning {proc.terminate()}
+        }
         DispatchQueue.global(qos:.userInitiated).async { [self] in
+            guard launch.sync(execute:{launched}) else{return}
             if let body {try? input.fileHandleForWriting.write(contentsOf:body)}
             try? input.fileHandleForWriting.close()
             var data=Data(),answer:Reply?,lastError:String?
+            var parts=[String:String](),dirty=Set<String>(),lastFlush=0.0
+            func flush(_ force:Bool=false){
+                let now=ProcessInfo.processInfo.systemUptime
+                let size=parts["answer"]?.utf8.count ?? 0
+                let interval=size>12000 ? 0.16:size>3000 ? 0.09:0.05
+                guard !dirty.isEmpty,force || now-lastFlush>=interval else{return}
+                lastFlush=now
+                for key in ["commentary","answer"] where dirty.contains(key) {
+                    let value=parts[key] ?? ""
+                    DispatchQueue.main.async {if !self.stopped{stream(key,value)}}
+                }
+                dirty.removeAll()
+            }
             func parse(_ line:Data){
                 if let r=try? JSONDecoder().decode(Reply.self,from:line){
-                    if let info=r.meter {DispatchQueue.main.async{if !self.stopped{meter(info)}}}
+                    if let channel=r.channel,let delta=r.delta,["commentary","answer"].contains(channel){
+                        parts[channel,default:""]+=delta
+                        dirty.insert(channel);flush()
+                    }
+                    else if let value=r.usageEvent {
+                        DispatchQueue.main.async {if !self.stopped{usage(value);if let detail=r.usageDetail {details(detail)}}}
+                    }
+                    else if let info=r.meter {DispatchQueue.main.async{if !self.stopped{meter(info)}}}
                     else if let p=r.progress {
                         DispatchQueue.main.async{
                             guard !self.stopped else{return}
@@ -129,10 +175,16 @@ final class Job {
                 data.append(chunk[start...])
             }
             if !data.isEmpty{parse(data)}
+            flush(true)
             proc.waitUntilExit()
             let final=answer
             let failure=proc.terminationStatus==0 && final != nil ? nil : (lastError.map{String($0.prefix(300))} ?? "Agent 未返回结果，请重试。")
-            DispatchQueue.main.async {if !self.stopped{finish(final,failure)}}
+            DispatchQueue.main.async {
+                Job.inFlight-=1
+                guard !self.stopped else{return}
+                if let value=final?.usage {usage(value)}
+                finish(final,failure)
+            }
         }
     }
 }
@@ -193,6 +245,7 @@ extension Store {
         let showOverview=active.isEmpty || fresh || insight(for:"guide")==nil
         var args=["generate",b.id,"--version",active]+reader.flags
         for crop in visualList where crop.kind=="crop" {args+=["--include-crop",crop.id]}
+        if prefs.bool(forKey:"reader.recover"){args.append("--recover")}
         if fresh {args+=["--new"]}
         var input:Data?
         if !overrides.isEmpty {
@@ -237,7 +290,6 @@ extension Store {
         job.run(args+span.flags,input,progress:{[weak self,weak task] str in
             guard let self,let task,self.readings[task.id]===task,task.running else{return}
             task.run.event(str)
-            if self.book?.id==task.id {self.objectWillChange.send();self.refresh()}
         },meter:{[weak self,weak task] info in
             guard let self,let task,self.readings[task.id]===task,task.running else{return}
             task.run.meter=info
@@ -245,6 +297,11 @@ extension Store {
             // The active version may belong to a different paper when this job ends.
             guard let self,let task,self.readings[task.id]===task,task.running else{return}
             task.run.versionID=version
+            if self.book?.id==task.id {self.scheduleRefresh()}
+        },usage:{[weak task] value in
+            if task?.run.usage != value {task?.run.usage=value}
+        },details:{[weak task] detail in
+            task?.run.usageDetail=detail
         }){[weak self,weak task] result,err in
             guard let self,let task,self.readings[task.id]===task,task.running else{return}
             self.finishReading(task,result,err)
@@ -255,6 +312,10 @@ extension Store {
         if current {refresh()}
         let run=task.run
         task.job=nil
+        if let details=result?.usageDetail {run.usageDetail=details}
+        if stopped || failure != nil {
+            run.usage=run.usage?.replacingOccurrences(of:"共消耗",with:"已统计") ?? "用量未返回"
+        }
         if let version=result?.version {run.versionID=version}
         if current && run.versionID==nil && active != task.sourceID {run.versionID=active}
         let message=stopped ? "已停止伴读，已保存的内容会保留":result?.message ?? "已保存伴读版本"
@@ -276,7 +337,7 @@ extension Store {
         if let failure {
             let partial=active != task.sourceID && edition?.scope.hasSuffix("部分完成")==true
             error=failure+(partial ? "\n已有内容已保存，可在伴读设置中补读。":"")
-        } else {toast(message)}
+        } else {toast(message+(run.usage.map{" · "+$0} ?? ""))}
     }
     func cancelGeneration(_ id:String){
         guard let task=readings[id],task.running else{return}
@@ -332,10 +393,12 @@ extension Store {
         chats[thread.id]=chat;chat.show()
     }
     func terminateJobs(){
+        cancelOpen()
         detection?.stop();ReadingAgent.shared.test?.stop()
         for task in readings.values where task.running {task.job?.stop()}
         readings.removeAll()
-        for chat in chats.values {chat.job?.stop()}
+        libraryJob?.stop()
+        for chat in chats.values {chat.stop()}
     }
 }
 
@@ -349,6 +412,12 @@ struct Turn:Codable,Identifiable {
     var agent="Codex CLI"
     var image=false
     var savedVersion:String?
+    // Missing fields in a 1.0 conversation mean a previously seen reply.
+    var unread:Bool?
+    var incomplete:Bool?
+    var commentary:String?
+    var usage:String?
+    var complete:Bool {!a.isEmpty && incomplete != true}
 }
 struct Conversation:Codable,Identifiable {
     var id=UUID().uuidString
@@ -359,6 +428,7 @@ struct Conversation:Codable,Identifiable {
     var claim,detail,original:String
     var turns=[Turn]()
     var insightID:String?=nil
+    var hasUnread:Bool {turns.contains{$0.unread==true}}
     var whole:Bool {anchor=="@paper"}
     var guide:Bool {anchor=="@guide"}
     var visualID:String? {anchor.hasPrefix("@visual:") ? String(anchor.dropFirst(8)):nil}
@@ -378,6 +448,18 @@ struct Conversation:Codable,Identifiable {
     }
     var title:String {turns.first?.q ?? "新追问"}
 }
+// Only the waiting row observes the stream. Persist one snapshot on completion
+// or interruption, never an accumulating series of partial replies.
+final class LiveReply:ObservableObject {
+    @Published var progress=""
+    @Published var commentary=""
+    @Published var answer=""
+    var usage:String?
+}
+
+final class ChatDraft:ObservableObject {
+    @Published var text=""
+}
 final class Chat:NSObject,ObservableObject,NSWindowDelegate {
     weak var store:Store?
     let book:Book
@@ -385,8 +467,11 @@ final class Chat:NSObject,ObservableObject,NSWindowDelegate {
     @Published var thread:Conversation
     var jumpID:String?
     @Published var jumpToken=0
-    @Published var draft=""
+    let composer=ChatDraft()
+    var draft:String {get{composer.text} set{composer.text=newValue}}
     @Published var job:Job?
+    private(set) var live=LiveReply()
+    @Published private(set) var isKey=false
     @Published var error=""
     @Published var attach=false
     @Published var saving=false
@@ -411,17 +496,28 @@ final class Chat:NSObject,ObservableObject,NSWindowDelegate {
         NSApp.activate(ignoringOtherApps:true)
         window?.makeKeyAndOrderFront(nil)
     }
+    func windowDidBecomeKey(_ notification:Notification){isKey=true}
+    func windowDidResignKey(_ notification:Notification){isKey=false}
     func windowWillClose(_ notification:Notification){
-        job?.stop();job=nil
+        stop()
         store?.chats.removeValue(forKey:thread.id)
         window?.contentView=nil;window=nil
     }
-    func persist(){
+    func markRead(_ visible:Set<String>){
+        guard isKey,window?.isKeyWindow==true,!visible.isEmpty else{return}
+        let seen=thread.turns.indices.filter{thread.turns[$0].unread==true && visible.contains(thread.turns[$0].id)}
+        guard !seen.isEmpty else{return}
+        var updated=thread
+        for i in seen {updated.turns[i].unread=nil}
+        thread=updated
+        persist(touch:false)
+    }
+    func persist(touch:Bool=true){
         do{
             let fm=FileManager.default
             try fm.createDirectory(at:book.chatURL,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let url=book.chatURL.appendingPathComponent(thread.id+".json")
-            thread.updated=Date().timeIntervalSince1970
+            if touch {thread.updated=Date().timeIntervalSince1970}
             try JSONEncoder().encode(thread).write(to:url,options:.atomic)
             history.saved(thread,in:book)
             try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:url.path)
@@ -432,6 +528,34 @@ final class Chat:NSObject,ObservableObject,NSWindowDelegate {
         let t=Conversation(version:thread.version,versionLabel:thread.versionLabel,anchor:thread.anchor,ids:thread.ids,page:thread.page,claim:thread.claim,detail:thread.detail,original:thread.original,insightID:thread.insightID)
         store.openChat(book,t)
         window?.close()
+    }
+    var canSend:Bool {job==nil && !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
+    func stop(){
+        guard let job else{return}
+        job.stop()
+        finish(nil,error:nil,stopped:true)
+    }
+    private func finish(_ result:Reply?,error message:String?,stopped:Bool=false) {
+        guard job != nil,let n=thread.turns.indices.last else{return}
+        var turn=thread.turns[n]
+        if let a=result?.answer,!a.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,message==nil {
+            turn.a=a
+            turn.unread=true
+            if let source=result?.agent {turn.agent=source}
+            turn.model=result?.model ?? ""
+            turn.effort=result?.effort
+            status=result?.resumed==true ? "已沿用本篇论文的会话":""
+        } else {
+            turn.a=live.answer
+            turn.incomplete=true
+            status=""
+            error=stopped ? "":message ?? "没有收到回复"
+        }
+        turn.commentary=live.commentary.isEmpty ? nil:live.commentary
+        turn.usage=live.usage ?? "用量未返回"
+        thread.turns[n]=turn
+        job=nil
+        persist()
     }
     func send(retry:Bool=false){
         guard job==nil else{return}
@@ -445,20 +569,24 @@ final class Chat:NSObject,ObservableObject,NSWindowDelegate {
         thread.turns.append(Turn(q:q,effort:reader.hasModel ? reader.effort:nil,agent:reader.label,image:attach && reader.isCodex))
         persist()
         var obj:[String:Any]=["question":q,"progress":true,"dialog":thread.id,"anchor":thread.anchor,"version":thread.version,"savedThread":["ids":thread.ids,"claim":thread.claim,"detail":thread.detail],"images":attach && reader.isCodex,
-                              "turns":thread.turns.dropLast().suffix(15).map{["q":$0.q,"a":$0.a]}]
+                              "turns":thread.turns.dropLast().filter{$0.complete}.suffix(15).map{["q":$0.q,"a":$0.a]}]
         if let id=thread.insightID {obj["insightID"]=id}
-        let request=Job();job=request
-        request.run(["ask",book.id]+reader.flags,try? JSONSerialization.data(withJSONObject:obj),progress:{[weak self] msg in self?.status=msg}){[weak self] result,err in
-            guard let self else{return}
-            self.job=nil; self.status=result?.resumed==true ? "已沿用本篇论文的会话":""
-            guard let a=result?.answer else{self.error=err ?? "没有收到回复";return}
-            let n=self.thread.turns.count-1
-            self.thread.turns[n].a=a;if let source=result?.agent{self.thread.turns[n].agent=source};self.thread.turns[n].model=result?.model ?? "";self.thread.turns[n].effort=result?.effort
-            self.persist()
+        let request=Job()
+        let response=LiveReply()
+        live=response
+        job=request
+        request.run(["ask",book.id]+reader.flags,try? JSONSerialization.data(withJSONObject:obj),
+                    progress:{msg in response.progress=msg},
+                    stream:{kind,text in
+                        if kind=="commentary" {response.commentary=text}
+                        if kind=="answer" {response.answer=text}
+                    },usage:{text in response.usage=text}){[weak self,weak request] result,err in
+            guard let self,let request,self.job===request else{return}
+            self.finish(result,error:err)
         }
     }
     func save(_ turn:Turn){
-        guard thread.paragraph, !saving, !turn.a.isEmpty,let idx=thread.turns.firstIndex(where:{$0.id==turn.id}) else{return}
+        guard thread.paragraph, !saving, turn.complete,let idx=thread.turns.firstIndex(where:{$0.id==turn.id}) else{return}
         let text=thread.claim.isEmpty ? String(turn.q.prefix(80)):thread.claim
         let claim=String(text.replacingOccurrences(of:"\n",with:" ").prefix(100))
         let detail=[thread.detail,turn.q,turn.a].filter{!$0.isEmpty}.joined(separator:"\n\n")
