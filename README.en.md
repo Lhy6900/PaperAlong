@@ -31,9 +31,9 @@ That’s why I built **PaperAlong**. The PDF is on the left and AI explanations 
 
 <h3 align="center">Read papers with AI, not through AI.</h3>
 
-<video controls preload="metadata" width="100%" poster="docs/assets/film-cover.png" src="docs/assets/PaperAlong-1.0.mp4">
-  <a href="docs/assets/PaperAlong-1.0.mp4?raw=true"><img src="docs/assets/reading.gif" alt="Play the complete PaperAlong film"></a>
-</video>
+<p align="center">
+  <a href="docs/assets/PaperAlong-1.0.mp4?raw=true"><img src="docs/assets/reading.gif" width="100%" alt="Play the complete PaperAlong film"></a>
+</p>
 
 <p align="center">
   <a href="docs/assets/PaperAlong-1.0.mp4?raw=true">▶ Watch the full film</a> ·

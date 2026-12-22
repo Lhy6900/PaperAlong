@@ -31,9 +31,9 @@
 
 <h3 align="center">Read papers with AI, not through AI.</h3>
 
-<video controls preload="metadata" width="100%" poster="docs/assets/film-cover.png" src="docs/assets/PaperAlong-1.0.mp4">
-  <a href="docs/assets/PaperAlong-1.0.mp4?raw=true"><img src="docs/assets/reading.gif" alt="观看完整宣传片 · 从拖入论文到对照原文阅读"></a>
-</video>
+<p align="center">
+  <a href="docs/assets/PaperAlong-1.0.mp4?raw=true"><img src="docs/assets/reading.gif" width="100%" alt="观看完整宣传片 · 从拖入论文到对照原文阅读"></a>
+</p>
 
 <p align="center">
   <a href="docs/assets/PaperAlong-1.0.mp4?raw=true">▶ 观看完整宣传片</a> ·
