@@ -1,0 +1,41 @@
+# Local builds and release staging
+/.build/
+/build/
+/dist/
+/DerivedData/
+*.app/
+*.dmg
+*.zip
+*.dSYM/
+*.xcuserstate
+xcuserdata/
+.DS_Store
+._*
+
+# Python, local configuration and signing files
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.pem
+*.p8
+*.p12
+*.mobileprovision
+*.log
+
+# Papers, user data and local captures
+*.pdf
+*.mp4
+*.mov
+*.wav
+library.json
+library-root.json
+books/
+Library/
+Components/
+*.sqlite*
+
+# The two reviewed assets linked from the project home page
+!/docs/assets/PaperAlong-1.0.mp4
+!/downloads/PaperAlong-1.0.dmg

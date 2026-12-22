@@ -1,0 +1,17 @@
+* text=auto
+*.swift text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+Source/bandu text eol=lf
+Tests/codex text eol=lf
+*.icns binary
+*.png binary
+*.gif binary
+*.woff2 binary
+Source/Math/katex.min.* linguist-vendored
+Source/Math/fonts/* linguist-vendored
+
+*.mp4 binary
+*.dmg binary
